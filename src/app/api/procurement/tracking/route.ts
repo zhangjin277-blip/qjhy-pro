@@ -17,7 +17,7 @@ export async function POST(req: Request) {
       [/^YT/i, "yuantong"],
       [/^[72][0-9]{11}$/, "zhongtong"],
       [/^1[0-9]{12}$|^31[0-9]{11}$/, "yunda"],
-      [/^77[0-9]{10}$|^268[0-9]{9}$/, "shentong"],
+      [/^77[0-9]{10}(?:[0-9]{3})?$|^268[0-9]{9}$/, "shentong"],
       [/^DPK/i, "debangkuaidi"],
       [/^E[A-Z][0-9]{9}[A-Z]{2}$/i, "ems"],
       [/^99[0-9]{11}$/, "youzhengguonei"],

@@ -67,43 +67,6 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const canReadAnchors = currentUser.isEmergency || anchorPermission?.scope !== "none";
 
   try {
-    const summaryRows = await db.execute(sql`
-      WITH latest_daily AS (
-        SELECT DISTINCT ON (c.dataset_id, c.live_account_id, c.subaccount_name, c.date)
-          c.dataset_id, c.live_account_id, c.subaccount_name, c.date,
-          c.cost_yuan, c.activations
-        FROM placement_cumulative_raw c
-        LEFT JOIN live_account a ON a.id = c.live_account_id
-        WHERE c.date BETWEEN ${placementFrom} AND ${to}
-          AND c.raw ? '_source_sheet'
-          AND c.dataset_id IN (${sql.join(
-            DATASET_IDS.map((id) => sql`${id}`),
-            sql`, `,
-          )})
-          ${scopeSql(placementScope, sql`a.agent_dingtalk_user_id`)}
-        ORDER BY c.dataset_id, c.live_account_id, c.subaccount_name, c.date, c.hour DESC
-      ), latest_account_dates AS (
-        SELECT dataset_id, live_account_id, MAX(date) AS date
-        FROM latest_daily
-        GROUP BY dataset_id, live_account_id
-      ), latest_account_snapshot AS (
-        SELECT latest_daily.*
-        FROM latest_daily
-        INNER JOIN latest_account_dates latest
-          ON latest.dataset_id = latest_daily.dataset_id
-          AND latest.live_account_id = latest_daily.live_account_id
-          AND latest.date = latest_daily.date
-      )
-      SELECT
-        dataset_id,
-        COALESCE(SUM(cost_yuan), 0)::float AS cost,
-        COALESCE(SUM(activations), 0)::int AS additions,
-        CASE WHEN COALESCE(SUM(activations), 0) > 0
-          THEN (SUM(cost_yuan) / SUM(activations))::float
-          ELSE NULL END AS cpi
-      FROM latest_account_snapshot
-      GROUP BY dataset_id
-    `);
     // 捕鱼直播只使用完整的累计日报。日志表保留每日快照，汇总卡片按直播账号最后日期汇总；
     // 小时投放表 placement_row 由投放数据板块单独使用。
     const dailyReportRows = await db.execute(sql`
@@ -117,30 +80,30 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           c.cost_yuan::float AS cost,
           c.activations::int AS additions,
           c.payment_yuan::float AS payment,
-          c.raw
+          c.raw,
+          a.account_name
         FROM placement_cumulative_raw c
+        LEFT JOIN live_account a ON a.id = c.live_account_id
         WHERE c.date BETWEEN ${placementFrom} AND ${to}
           AND c.raw ? '_source_sheet'
           AND c.dataset_id IN (${sql.join(
             DATASET_IDS.map((id) => sql`${id}`),
             sql`, `,
           )})
+          ${scopeSql(placementScope, sql`a.agent_dingtalk_user_id`)}
         ORDER BY c.dataset_id, c.live_account_id, c.subaccount_name, c.date, c.hour DESC
       )
       SELECT
         c.dataset_id,
         c.live_account_id,
-        a.account_name,
+        c.account_name,
         c.date,
         c.cost,
         c.additions,
         c.payment,
         c.raw
       FROM latest_daily c
-      LEFT JOIN live_account a ON a.id = c.live_account_id
-      WHERE 1 = 1
-        ${scopeSql(placementScope, sql`a.agent_dingtalk_user_id`)}
-      ORDER BY c.date DESC, c.dataset_id, a.account_name
+      ORDER BY c.date DESC, c.dataset_id, c.account_name
     `);
 
     const normalizeReportKey = (value: string): string => value.replace(/[\s\r\n\t]/g, "").trim();
@@ -204,31 +167,40 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         current.payment += Number(source.payment ?? 0);
       }
     }
-    const reportAccountRows = await db.execute(sql`
-      WITH latest_report_dates AS (
-        SELECT dataset_id, MAX(date) AS date
-        FROM placement_cumulative_raw
-        WHERE date BETWEEN ${placementFrom} AND ${to}
-          AND dataset_id IN (${sql.join(
-            DATASET_IDS.map((id) => sql`${id}`),
-            sql`, `,
-          )})
-          AND raw ? '_source_sheet'
-        GROUP BY dataset_id
-      )
-      SELECT DISTINCT
-        c.dataset_id,
-        c.live_account_id,
-        a.account_name
-      FROM placement_cumulative_raw c
-      INNER JOIN latest_report_dates latest
-        ON latest.dataset_id = c.dataset_id
-        AND latest.date = c.date
-      LEFT JOIN live_account a ON a.id = c.live_account_id
-      WHERE c.raw ? '_source_sheet'
-        ${scopeSql(placementScope, sql`a.agent_dingtalk_user_id`)}
-      ORDER BY c.dataset_id, a.account_name
-    `);
+    const latestReportDateByDataset = new Map<string, string>();
+    for (const row of dailyMap.values()) {
+      const current = latestReportDateByDataset.get(row.dataset_id);
+      if (!current || row.date > current) latestReportDateByDataset.set(row.dataset_id, row.date);
+    }
+    const reportAccounts = new Map<string, { dataset_id: string; account_name: string | null }>();
+    for (const row of dailyMap.values()) {
+      if (row.date !== latestReportDateByDataset.get(row.dataset_id)) continue;
+      reportAccounts.set(`${row.dataset_id}|${row.live_account_id}`, {
+        dataset_id: row.dataset_id,
+        account_name: row.account_name,
+      });
+    }
+    const latestAccountRows = new Map<
+      string,
+      typeof dailyMap extends Map<string, infer T> ? T : never
+    >();
+    for (const row of dailyMap.values()) {
+      const key = `${row.dataset_id}|${row.live_account_id}`;
+      const current = latestAccountRows.get(key);
+      if (!current || row.date > current.date) latestAccountRows.set(key, row);
+    }
+    const summary = DATASETS.map((item) => {
+      const rows = [...latestAccountRows.values()].filter((row) => row.dataset_id === item.id);
+      const cost = rows.reduce((total, row) => total + row.cost, 0);
+      const additions = rows.reduce((total, row) => total + row.additions, 0);
+      return {
+        id: item.id,
+        label: item.label,
+        cost,
+        additions,
+        cpi: additions > 0 ? cost / additions : null,
+      };
+    });
     const dailyRows = [...dailyMap.values()].map((row) => ({
       ...row,
       cpi: row.additions > 0 ? row.cost / row.additions : null,
@@ -258,8 +230,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       return result;
     };
 
-    const anchors = canReadAnchors
-      ? await db.execute(sql`
+    const [anchors, anchorDaily, accounts, anchorAccounts, operators] = await Promise.all([
+      canReadAnchors
+        ? db.execute(sql`
           SELECT
             la.business_line,
             la.dingtalk_user_id,
@@ -291,9 +264,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
             la.employment_type, la.work_status
           ORDER BY la.business_line, la.work_status, name
         `)
-      : [];
-    const anchorDaily = canReadAnchors
-      ? await db.execute(sql`
+        : Promise.resolve([]),
+      canReadAnchors
+        ? db.execute(sql`
           SELECT
             la.business_line,
             (l.start_at AT TIME ZONE 'Asia/Shanghai')::date AS date,
@@ -307,11 +280,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           GROUP BY la.business_line, date
           ORDER BY date, la.business_line
         `)
-      : [];
-    // Keep the account rows used by the project cards, but leave monthly
-    // placement metrics to the投流日志-derived rows above. The previous
-    // per-account correlated monthly scans made this endpoint unnecessarily slow.
-    const accounts = await db.execute(sql`
+        : Promise.resolve([]),
+      // Keep the account rows used by the project cards, but leave monthly
+      // placement metrics to the投流日志-derived rows above. The previous
+      // per-account correlated monthly scans made this endpoint unnecessarily slow.
+      db.execute(sql`
       SELECT
         a.id,
         a.account_name,
@@ -333,9 +306,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       LEFT JOIN dingtalk_user du ON du.user_id = a.agent_dingtalk_user_id
       WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
       ORDER BY a.product, a.account_name
-    `);
-    const anchorAccounts = canReadAnchors
-      ? await db.execute(sql`
+    `),
+      canReadAnchors
+        ? db.execute(sql`
           SELECT
             b.dingtalk_user_id AS user_id,
             a.id AS account_id,
@@ -357,8 +330,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
             AND (b.effective_to IS NULL OR b.effective_to >= ${anchorToday})
           ORDER BY b.dingtalk_user_id, a.product, a.account_name
         `)
-      : [];
-    const operators = await db.execute(sql`
+        : Promise.resolve([]),
+      db.execute(sql`
       SELECT
         a.agent_dingtalk_user_id AS user_id,
         COALESCE(du.name, '未配置') AS name,
@@ -370,21 +343,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
       GROUP BY a.agent_dingtalk_user_id, du.name, du.title
       ORDER BY account_count DESC, name
-    `);
+    `),
+    ]);
 
     const labels = new Map<string, string>(DATASETS.map((item) => [item.id, item.label]));
-    const summary = DATASETS.map((item) => {
-      const row = (summaryRows as unknown as Record<string, unknown>[]).find(
-        (candidate) => candidate.dataset_id === item.id,
-      );
-      return {
-        id: item.id,
-        label: item.label,
-        cost: Number(row?.cost ?? 0),
-        additions: Number(row?.additions ?? 0),
-        cpi: row?.cpi == null ? null : Number(row.cpi),
-      };
-    });
 
     return NextResponse.json({
       summary,
@@ -426,9 +388,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           ),
         },
       })),
-      accountOptions: (reportAccountRows as unknown as Record<string, unknown>[]).map((row) => ({
-        id: String(row.live_account_id),
-        accountId: row.live_account_id,
+      accountOptions: [...reportAccounts.entries()].map(([key, row]) => ({
+        id: key.split("|")[1],
+        accountId: key.split("|")[1],
         product: labels.get(String(row.dataset_id)) ?? String(row.dataset_id),
         name: String(row.account_name ?? "未绑定账号"),
       })),

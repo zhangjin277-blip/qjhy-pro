@@ -55,13 +55,6 @@ import {
 } from "recharts";
 
 type ViewKey = "overview" | "anchors" | "daily";
-interface ProductSummary {
-  id: string;
-  label: string;
-  cost: number;
-  additions: number;
-  cpi: number | null;
-}
 interface PlacementAccountOption {
   id: string;
   accountId: string;
@@ -272,7 +265,6 @@ export function BuyuProjectHub({
         if (!response.ok)
           throw new Error((await response.json().catch(() => null))?.error ?? "数据加载失败");
         return response.json() as Promise<{
-          summary: ProductSummary[];
           daily: DailyRow[];
           accountOptions: PlacementAccountOption[];
           anchors: AnchorRow[];
@@ -1941,7 +1933,7 @@ function DailyView({
   dateTo: string;
   canManualPlacementPull: boolean;
 }): React.JSX.Element {
-  const PAGE_SIZE = 31;
+  const MONTH_PAGE_SIZE = 31;
   const [productFilter, setProductFilter] = useState("3D");
   const [accountFilter, setAccountFilter] = useState("all");
   const [page, setPage] = useState(1);
@@ -2108,17 +2100,13 @@ function DailyView({
         summary: DailyRow;
       } => month.summary !== null,
     );
-  const expandedDetailRows = monthlyRows.flatMap((month) =>
-    month.details.map((row) => ({ monthKey: month.monthKey, row })),
-  );
-  const pageCount = Math.max(1, Math.ceil(expandedDetailRows.length / PAGE_SIZE));
-  const pagedDetailRows = expandedDetailRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  const pagedDetailsByMonth = new Map<string, DailyRow[]>();
-  for (const { monthKey, row } of pagedDetailRows) {
-    const monthRows = pagedDetailsByMonth.get(monthKey);
-    if (monthRows) monthRows.push(row);
-    else pagedDetailsByMonth.set(monthKey, [row]);
-  }
+  const expandedDetailRows = monthlyRows.flatMap((month) => month.details);
+  // Keep a month indivisible during pagination. Splitting the flattened daily
+  // rows at the page boundary made an expanded month show only part of its dates.
+  const expandedMonths = monthlyRows.filter((month) => month.details.length > 0);
+  const pageCount = Math.max(1, Math.ceil(expandedMonths.length / MONTH_PAGE_SIZE));
+  const pagedMonths = expandedMonths.slice((page - 1) * MONTH_PAGE_SIZE, page * MONTH_PAGE_SIZE);
+  const pagedMonthKeys = new Set(pagedMonths.map((month) => month.monthKey));
   const displayRows = [
     ...(yearSummary ? [{ kind: "year" as const, row: yearSummary }] : []),
     ...monthlyRows.flatMap((month) => [
@@ -2128,7 +2116,7 @@ function DailyView({
         monthKey: month.monthKey,
         expanded: month.expanded,
       },
-      ...(pagedDetailsByMonth.get(month.monthKey) ?? []).map((row) => ({
+      ...(pagedMonthKeys.has(month.monthKey) ? month.details : []).map((row) => ({
         kind: "detail" as const,
         row,
         monthKey: month.monthKey,
@@ -2374,29 +2362,31 @@ function DailyView({
       {!loading && expandedDetailRows.length > 0 ? (
         <div className="flex items-center justify-between gap-3 text-xs text-slate-500">
           <span>
-            共 {expandedDetailRows.length} 条明细 · {monthlyRows.length} 个月 · 第 {page} /{" "}
-            {pageCount} 页
+            共 {expandedDetailRows.length} 条明细 · {monthlyRows.length} 个月
+            {pageCount > 1 ? ` · 第 ${page} / ${pageCount} 页` : ""}
           </span>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-label="上一页"
-              disabled={page <= 1}
-              onClick={() => setPage((current) => Math.max(1, current - 1))}
-              className="flex size-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <ChevronLeft className="size-4" />
-            </button>
-            <button
-              type="button"
-              aria-label="下一页"
-              disabled={page >= pageCount}
-              onClick={() => setPage((current) => Math.min(pageCount, current + 1))}
-              className="flex size-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <ChevronRight className="size-4" />
-            </button>
-          </div>
+          {pageCount > 1 ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-label="上一页"
+                disabled={page <= 1}
+                onClick={() => setPage((current) => Math.max(1, current - 1))}
+                className="flex size-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronLeft className="size-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="下一页"
+                disabled={page >= pageCount}
+                onClick={() => setPage((current) => Math.min(pageCount, current + 1))}
+                className="flex size-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronRight className="size-4" />
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>
