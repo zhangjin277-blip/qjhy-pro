@@ -549,7 +549,7 @@ function BusinessReviewForm({
   const submit = (advance: boolean) => {
     startSaving(async () => {
       try {
-        await saveRecruitmentBusinessReview({
+        const result = await saveRecruitmentBusinessReview({
           id,
           equipmentStatus,
           willingness,
@@ -559,6 +559,10 @@ function BusinessReviewForm({
           ...Object.fromEntries(Object.entries(notes).map(([key, value]) => [key, value || null])),
           advance,
         });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
         toast.success(advance ? "已提交运营复评" : "商务初评已保存");
         onSaved(advance);
       } catch (error) {
@@ -699,13 +703,17 @@ function OperationReviewForm({
   const submit = (advance: boolean) => {
     startSaving(async () => {
       try {
-        await saveRecruitmentOperationReview({
+        const result = await saveRecruitmentOperationReview({
           id,
           operationReviewCount: Number(reviewCount),
           finalGrade,
           operationFeedback: feedback,
           advance,
         });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
         toast.success(advance ? "运营复评已完成" : "运营复评已保存");
         onSaved(advance);
       } catch (error) {
@@ -791,13 +799,17 @@ function OnboardingForm({
   const submit = () => {
     startSaving(async () => {
       try {
-        await saveRecruitmentOnboarding({
+        const result = await saveRecruitmentOnboarding({
           id,
           joinDate: joinDate || null,
           firstLiveDate: firstLiveDate || null,
           signingStatus,
           abnormalNote: abnormalNote || null,
         });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
         toast.success("入会签约信息已保存");
         onSaved();
       } catch (error) {

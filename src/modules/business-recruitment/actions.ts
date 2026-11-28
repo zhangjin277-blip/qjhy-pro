@@ -31,6 +31,28 @@ export type RecruitmentSaveResult = { ok: true; id: string } | { ok: false; erro
 
 export type RecruitmentDeleteResult = { ok: true } | { ok: false; error: string };
 
+async function recruitmentFormResult(
+  save: () => Promise<{ ok: true }>,
+): Promise<RecruitmentDeleteResult> {
+  try {
+    return await save();
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      const message = error.issues[0]?.message;
+      return {
+        ok: false,
+        error:
+          message && /[\u4e00-\u9fff]/.test(message)
+            ? message
+            : "表单内容不符合要求，请检查必填项、数值范围及日期格式",
+      };
+    }
+    if (error instanceof AppError) return { ok: false, error: error.message };
+    console.error("[商务招募] 表单保存失败", error);
+    return { ok: false, error: "保存失败，请稍后重试；若仍失败，请联系管理员" };
+  }
+}
+
 function requirePoint(allowed: boolean, message: string): void {
   if (!allowed) throw new AppError("AUTH_FORBIDDEN", message, 403);
 }
@@ -190,145 +212,155 @@ export async function deleteRecruitmentCandidate(input: unknown): Promise<Recrui
   }
 }
 
-export async function saveRecruitmentBusinessReview(input: unknown): Promise<{ ok: true }> {
-  const data = SaveRecruitmentBusinessReviewInput.parse(input);
-  const access = await resolveRecruitmentAccess();
-  requirePoint(access.canEditCandidate, "无商务初评权限");
-  const before = await findVisibleRecruitmentCandidate(data.id, access);
-  const count = countBusinessReview(data);
-  const grade = recommendRecruitmentGrade(count);
-  const nextStatus =
-    data.advance && (before.status === "draft" || before.status === "business_review")
-      ? "operation_review"
-      : before.status === "draft"
-        ? "business_review"
-        : before.status;
-  await db.transaction(async (tx) => {
-    await tx
-      .update(business_recruitment_candidate)
-      .set({
-        equipment_status: data.equipmentStatus,
-        willingness: data.willingness,
-        policy: data.policy || null,
-        appearance_pass: data.appearancePass,
-        appearance_note: data.appearanceNote || null,
-        voice_pass: data.voicePass,
-        voice_note: data.voiceNote || null,
-        expression_pass: data.expressionPass,
-        expression_note: data.expressionNote || null,
-        internet_sense_pass: data.internetSensePass,
-        internet_sense_note: data.internetSenseNote || null,
-        resilience_pass: data.resiliencePass,
-        resilience_note: data.resilienceNote || null,
-        operator_user_id: data.operatorUserId || null,
-        business_review_count: count,
-        suggested_grade: grade,
-        status: nextStatus,
-        updated_at: new Date(),
-      })
-      .where(eq(business_recruitment_candidate.id, data.id));
-    await tx.insert(business_recruitment_event).values({
-      candidate_id: data.id,
-      actor_user_id: access.actorUserId,
-      event_type: "business_review_saved",
-      from_status: before.status,
-      to_status: nextStatus,
-      payload: { passCount: count, suggestedGrade: grade, advance: data.advance },
+export async function saveRecruitmentBusinessReview(
+  input: unknown,
+): Promise<RecruitmentDeleteResult> {
+  return recruitmentFormResult(async () => {
+    const data = SaveRecruitmentBusinessReviewInput.parse(input);
+    const access = await resolveRecruitmentAccess();
+    requirePoint(access.canEditCandidate, "无商务初评权限");
+    const before = await findVisibleRecruitmentCandidate(data.id, access);
+    const count = countBusinessReview(data);
+    const grade = recommendRecruitmentGrade(count);
+    const nextStatus =
+      data.advance && (before.status === "draft" || before.status === "business_review")
+        ? "operation_review"
+        : before.status === "draft"
+          ? "business_review"
+          : before.status;
+    await db.transaction(async (tx) => {
+      await tx
+        .update(business_recruitment_candidate)
+        .set({
+          equipment_status: data.equipmentStatus,
+          willingness: data.willingness,
+          policy: data.policy || null,
+          appearance_pass: data.appearancePass,
+          appearance_note: data.appearanceNote || null,
+          voice_pass: data.voicePass,
+          voice_note: data.voiceNote || null,
+          expression_pass: data.expressionPass,
+          expression_note: data.expressionNote || null,
+          internet_sense_pass: data.internetSensePass,
+          internet_sense_note: data.internetSenseNote || null,
+          resilience_pass: data.resiliencePass,
+          resilience_note: data.resilienceNote || null,
+          operator_user_id: data.operatorUserId || null,
+          business_review_count: count,
+          suggested_grade: grade,
+          status: nextStatus,
+          updated_at: new Date(),
+        })
+        .where(eq(business_recruitment_candidate.id, data.id));
+      await tx.insert(business_recruitment_event).values({
+        candidate_id: data.id,
+        actor_user_id: access.actorUserId,
+        event_type: "business_review_saved",
+        from_status: before.status,
+        to_status: nextStatus,
+        payload: { passCount: count, suggestedGrade: grade, advance: data.advance },
+      });
     });
+    await writeAuditLog({
+      user_id: access.actorUserId,
+      action: "business_recruitment.business_review",
+      target_type: "business_recruitment_candidate",
+      target_id: data.id,
+      before: { status: before.status },
+      after: { status: nextStatus, passCount: count, suggestedGrade: grade },
+    });
+    return { ok: true };
   });
-  await writeAuditLog({
-    user_id: access.actorUserId,
-    action: "business_recruitment.business_review",
-    target_type: "business_recruitment_candidate",
-    target_id: data.id,
-    before: { status: before.status },
-    after: { status: nextStatus, passCount: count, suggestedGrade: grade },
-  });
-  return { ok: true };
 }
 
-export async function saveRecruitmentOperationReview(input: unknown): Promise<{ ok: true }> {
-  const data = SaveRecruitmentOperationReviewInput.parse(input);
-  const access = await resolveRecruitmentAccess();
-  requirePoint(access.canReviewOperation, "无运营复评权限");
-  const before = await findVisibleRecruitmentCandidate(data.id, access);
-  const nextStatus =
-    data.advance && before.status === "operation_review" ? "signing" : before.status;
-  await db.transaction(async (tx) => {
-    await tx
-      .update(business_recruitment_candidate)
-      .set({
-        operation_review_count: data.operationReviewCount,
-        final_grade: data.finalGrade,
-        operator_user_id: data.operatorUserId || null,
-        operation_feedback: data.operationFeedback,
-        status: nextStatus,
-        updated_at: new Date(),
-      })
-      .where(eq(business_recruitment_candidate.id, data.id));
-    await tx.insert(business_recruitment_event).values({
-      candidate_id: data.id,
-      actor_user_id: access.actorUserId,
-      event_type: "operation_review_saved",
-      from_status: before.status,
-      to_status: nextStatus,
-      payload: {
-        passCount: data.operationReviewCount,
-        finalGrade: data.finalGrade,
-        operatorUserId: data.operatorUserId,
-        advance: data.advance,
-      },
+export async function saveRecruitmentOperationReview(
+  input: unknown,
+): Promise<RecruitmentDeleteResult> {
+  return recruitmentFormResult(async () => {
+    const data = SaveRecruitmentOperationReviewInput.parse(input);
+    const access = await resolveRecruitmentAccess();
+    requirePoint(access.canReviewOperation, "无运营复评权限");
+    const before = await findVisibleRecruitmentCandidate(data.id, access);
+    const nextStatus =
+      data.advance && before.status === "operation_review" ? "signing" : before.status;
+    await db.transaction(async (tx) => {
+      await tx
+        .update(business_recruitment_candidate)
+        .set({
+          operation_review_count: data.operationReviewCount,
+          final_grade: data.finalGrade,
+          operator_user_id: data.operatorUserId || null,
+          operation_feedback: data.operationFeedback,
+          status: nextStatus,
+          updated_at: new Date(),
+        })
+        .where(eq(business_recruitment_candidate.id, data.id));
+      await tx.insert(business_recruitment_event).values({
+        candidate_id: data.id,
+        actor_user_id: access.actorUserId,
+        event_type: "operation_review_saved",
+        from_status: before.status,
+        to_status: nextStatus,
+        payload: {
+          passCount: data.operationReviewCount,
+          finalGrade: data.finalGrade,
+          operatorUserId: data.operatorUserId,
+          advance: data.advance,
+        },
+      });
     });
+    await writeAuditLog({
+      user_id: access.actorUserId,
+      action: "business_recruitment.operation_review",
+      target_type: "business_recruitment_candidate",
+      target_id: data.id,
+      before: { status: before.status },
+      after: { status: nextStatus, finalGrade: data.finalGrade },
+    });
+    return { ok: true };
   });
-  await writeAuditLog({
-    user_id: access.actorUserId,
-    action: "business_recruitment.operation_review",
-    target_type: "business_recruitment_candidate",
-    target_id: data.id,
-    before: { status: before.status },
-    after: { status: nextStatus, finalGrade: data.finalGrade },
-  });
-  return { ok: true };
 }
 
-export async function saveRecruitmentOnboarding(input: unknown): Promise<{ ok: true }> {
-  const data = SaveRecruitmentOnboardingInput.parse(input);
-  const access = await resolveRecruitmentAccess();
-  requirePoint(access.canManageSigning, "无入会签约维护权限");
-  const before = await findVisibleRecruitmentCandidate(data.id, access);
-  const nextStatus = onboardingStatus(data);
-  await db.transaction(async (tx) => {
-    await tx
-      .update(business_recruitment_candidate)
-      .set({
-        join_date: data.joinDate || null,
-        first_live_date: data.firstLiveDate || null,
-        signing_status: data.signingStatus,
-        abnormal_note: data.abnormalNote || null,
-        status: nextStatus,
-        updated_at: new Date(),
-      })
-      .where(eq(business_recruitment_candidate.id, data.id));
-    await tx.insert(business_recruitment_event).values({
-      candidate_id: data.id,
-      actor_user_id: access.actorUserId,
-      event_type: "onboarding_saved",
-      from_status: before.status,
-      to_status: nextStatus,
-      payload: {
-        joinDate: data.joinDate,
-        firstLiveDate: data.firstLiveDate,
-        signingStatus: data.signingStatus,
-      },
+export async function saveRecruitmentOnboarding(input: unknown): Promise<RecruitmentDeleteResult> {
+  return recruitmentFormResult(async () => {
+    const data = SaveRecruitmentOnboardingInput.parse(input);
+    const access = await resolveRecruitmentAccess();
+    requirePoint(access.canManageSigning, "无入会签约维护权限");
+    const before = await findVisibleRecruitmentCandidate(data.id, access);
+    const nextStatus = onboardingStatus(data);
+    await db.transaction(async (tx) => {
+      await tx
+        .update(business_recruitment_candidate)
+        .set({
+          join_date: data.joinDate || null,
+          first_live_date: data.firstLiveDate || null,
+          signing_status: data.signingStatus,
+          abnormal_note: data.abnormalNote || null,
+          status: nextStatus,
+          updated_at: new Date(),
+        })
+        .where(eq(business_recruitment_candidate.id, data.id));
+      await tx.insert(business_recruitment_event).values({
+        candidate_id: data.id,
+        actor_user_id: access.actorUserId,
+        event_type: "onboarding_saved",
+        from_status: before.status,
+        to_status: nextStatus,
+        payload: {
+          joinDate: data.joinDate,
+          firstLiveDate: data.firstLiveDate,
+          signingStatus: data.signingStatus,
+        },
+      });
     });
+    await writeAuditLog({
+      user_id: access.actorUserId,
+      action: "business_recruitment.onboarding",
+      target_type: "business_recruitment_candidate",
+      target_id: data.id,
+      before: { status: before.status },
+      after: { status: nextStatus, signingStatus: data.signingStatus },
+    });
+    return { ok: true };
   });
-  await writeAuditLog({
-    user_id: access.actorUserId,
-    action: "business_recruitment.onboarding",
-    target_type: "business_recruitment_candidate",
-    target_id: data.id,
-    before: { status: before.status },
-    after: { status: nextStatus, signingStatus: data.signingStatus },
-  });
-  return { ok: true };
 }
