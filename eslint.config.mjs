@@ -15,6 +15,8 @@ export default tseslint.config(
       "dist",
       "**/dist/**",
       "src/db/migrations",
+      // Vendored legacy JS migrated from miracle-pro3; TS files in this directory remain linted.
+      "src/modules/attendance/pro3/**/*.js",
       ".claude/worktrees/**",
       ".local-backups/**",
       ".tmp*/**",

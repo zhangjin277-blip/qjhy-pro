@@ -1,7 +1,9 @@
 import { dispatch } from "@/modules/attendance/pro3/server/dispatch";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-type Context = { params: Promise<{ path: string[] }> };
+interface Context {
+  params: Promise<{ path: string[] }>;
+}
 async function handler(request: Request, context: Context) {
   return dispatch(request, (await context.params).path);
 }

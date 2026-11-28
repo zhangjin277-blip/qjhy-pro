@@ -10,12 +10,12 @@ import { eq } from "drizzle-orm";
 
 const execFileAsync = promisify(execFile);
 
-type HourlySource = {
+interface HourlySource {
   name: string;
   conversationId: string;
   datasetId: "product_buyu" | "product_ue4" | "product_urp";
   format: "omni" | "legacy";
-};
+}
 
 // 每小时 05 分读取各产品自己的播报群。不要把日报群加入这里：日报是 daily 粒度，
 // 小时播报是 hourly 粒度，两者分别落库，避免互相覆盖。
