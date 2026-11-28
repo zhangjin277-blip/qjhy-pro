@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { DashboardShell } from "./_components/shell";
-import { resolveVisibleModules, isSuperAdmin } from "@/modules/permissions/server";
+import { resolveLayoutPermissions, resolveVisibleModules } from "@/modules/permissions/server";
 import type { ModuleKey } from "@/modules/permissions";
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -75,8 +75,9 @@ export default async function DashboardLayout({ children }: { children: React.Re
           </main>
         );
       }
-      userTitle = await isSuperAdmin(identity.dingtalkUserId) ? "超级管理员" : identity.title;
-      visibleModuleIds = [...(await resolveVisibleModules(identity.dingtalkUserId))];
+      const layoutPerms = await resolveLayoutPermissions(identity.dingtalkUserId);
+      userTitle = layoutPerms.isSuperAdmin ? "超级管理员" : identity.title;
+      visibleModuleIds = [...layoutPerms.visibleModules];
     }
   }
 

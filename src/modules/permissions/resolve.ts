@@ -1,5 +1,5 @@
 import "server-only";
-import { and, eq, gt, isNull, or } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, or } from "drizzle-orm";
 import { db } from "@/db/client";
 import {
   auth_permission_override,
@@ -90,13 +90,16 @@ export async function resolvePermission(
   userId: string,
   module: ModuleKey,
 ): Promise<ResolvedPermission> {
-  const [user] = await db.select().from(dingtalk_user).where(eq(dingtalk_user.user_id, userId));
+  const [[user], superAdmin] = await Promise.all([
+    db.select().from(dingtalk_user).where(eq(dingtalk_user.user_id, userId)),
+    isSuperAdmin(userId),
+  ]);
 
   if (!user) {
     return { ...NULL_PERMISSION, sources: [] };
   }
 
-  if (await isSuperAdmin(userId)) {
+  if (superAdmin) {
     return {
       scope: "all",
       points: new Set(MODULE_POINTS[module].map((p) => p.key)),
@@ -105,61 +108,50 @@ export async function resolvePermission(
     };
   }
 
-  // 1. 解析项目岗位：override > 钉钉 title > "其他"
-  const [posOverride] = await db
-    .select({ position: user_position_override.position })
-    .from(user_position_override)
-    .where(eq(user_position_override.user_id, userId));
+  // 1. 并行拉取岗位覆盖、部门主管身份、个人板块覆盖
+  const [[posOverride], leaderRows, [overrideRow]] = await Promise.all([
+    db
+      .select({ position: user_position_override.position })
+      .from(user_position_override)
+      .where(eq(user_position_override.user_id, userId)),
+    db.select().from(dept_leader).where(eq(dept_leader.user_id, userId)),
+    db
+      .select()
+      .from(auth_permission_override)
+      .where(
+        and(
+          eq(auth_permission_override.user_id, userId),
+          eq(auth_permission_override.module, module),
+          or(
+            isNull(auth_permission_override.expires_at),
+            gt(auth_permission_override.expires_at, new Date()),
+          ),
+        ),
+      ),
+  ]);
+
   const position = posOverride?.position ?? user.title ?? "其他";
-  const [roleRow] = await db
+  const candidatePositions = position === "其他" ? ["其他"] : [position, "其他"];
+  const roleRows = await db
     .select()
     .from(role_default_permission)
     .where(
       and(
-        eq(role_default_permission.position, position),
+        inArray(role_default_permission.position, candidatePositions),
         eq(role_default_permission.module, module),
       ),
     );
+  const roleRow =
+    roleRows.find((r) => r.position === position) ?? roleRows.find((r) => r.position === "其他");
 
-  let role: { scope: Scope; points: string[] } = { scope: "none", points: [] };
-  if (roleRow) {
-    role = { scope: roleRow.scope, points: roleRow.points };
-  } else {
-    const [fallbackRow] = await db
-      .select()
-      .from(role_default_permission)
-      .where(
-        and(
-          eq(role_default_permission.position, "其他"),
-          eq(role_default_permission.module, module),
-        ),
-      );
-    if (fallbackRow) {
-      role = { scope: fallbackRow.scope, points: fallbackRow.points };
-    }
-  }
+  let role: { scope: Scope; points: string[] } = roleRow
+    ? { scope: roleRow.scope, points: roleRow.points }
+    : { scope: "none", points: [] };
 
   // 全员默认可读取自己的考勤，不依赖岗位权限是否已初始化。
   if (module === "attendance") role = { scope: "self", points: ["approval"] };
 
-  // 2. dept_leader
-  const leaderRows = await db.select().from(dept_leader).where(eq(dept_leader.user_id, userId));
   const isDeptLeader = leaderRows.length > 0;
-
-  // 3. override（按 module，且未过期）
-  const [overrideRow] = await db
-    .select()
-    .from(auth_permission_override)
-    .where(
-      and(
-        eq(auth_permission_override.user_id, userId),
-        eq(auth_permission_override.module, module),
-        or(
-          isNull(auth_permission_override.expires_at),
-          gt(auth_permission_override.expires_at, new Date()),
-        ),
-      ),
-    );
 
   const override = overrideRow
     ? {
@@ -200,19 +192,166 @@ export async function resolvePermission(
   return { ...merged, delegatedUserIds, sources };
 }
 
+/** 判断某模块在侧边栏是否可见（纯函数，供批量计算与单测复用） */
+export function isModuleVisible(
+  module: ModuleKey,
+  perm: Pick<Permission, "scope" | "points">,
+): boolean {
+  if (module === "goals") {
+    return perm.scope !== "none" && perm.points.has("view");
+  }
+  return perm.scope !== "none" || perm.points.size > 0;
+}
+
+export interface RoleDefaultRowLike {
+  position: string;
+  module: string;
+  scope: Scope;
+  points: string[];
+}
+
+export interface PermissionOverrideRowLike {
+  module: string;
+  scope: Scope | null;
+  points: string[] | null;
+}
+
+/** 根据批量拉取的权限行一次性计算所有可见模块（纯函数） */
+export function resolveVisibleModulesFromRows(input: {
+  position: string;
+  isDeptLeader: boolean;
+  roleRows: RoleDefaultRowLike[];
+  overrideRows: PermissionOverrideRowLike[];
+}): Set<ModuleKey> {
+  const { position, isDeptLeader, roleRows, overrideRows } = input;
+  const exactRoleByModule = new Map<string, RoleDefaultRowLike>();
+  const fallbackRoleByModule = new Map<string, RoleDefaultRowLike>();
+  for (const row of roleRows) {
+    if (row.position === position) {
+      exactRoleByModule.set(row.module, row);
+    } else if (row.position === "其他") {
+      fallbackRoleByModule.set(row.module, row);
+    }
+  }
+
+  const overrideByModule = new Map<string, PermissionOverrideRowLike>();
+  for (const row of overrideRows) {
+    overrideByModule.set(row.module, row);
+  }
+
+  const visible = new Set<ModuleKey>();
+  for (const moduleKey of MODULE_KEYS) {
+    const roleRow = exactRoleByModule.get(moduleKey) ?? fallbackRoleByModule.get(moduleKey);
+    let role: { scope: Scope; points: string[] } = roleRow
+      ? { scope: roleRow.scope, points: roleRow.points }
+      : { scope: "none", points: [] };
+
+    if (moduleKey === "attendance") {
+      role = { scope: "self", points: ["approval"] };
+    }
+
+    const overrideRow = overrideByModule.get(moduleKey);
+    const override = overrideRow
+      ? {
+          ...(overrideRow.scope !== null ? { scope: overrideRow.scope } : {}),
+          points: overrideRow.points,
+        }
+      : null;
+
+    const merged = mergePermissions(role, isDeptLeader, override);
+    if (moduleKey === "attendance") {
+      merged.points = new Set([...merged.points, "approval"]);
+    }
+
+    if (isModuleVisible(moduleKey, merged)) {
+      visible.add(moduleKey);
+    }
+  }
+  return visible;
+}
+
+/**
+ * 一次性算出某用户的超管状态与 sidebar 可见 module 集合。
+ * 供 dashboard layout 复用超管查询结果，避免重复查 auth_super_admin。
+ *
+ * 采用按用户批量查表（缺失用户/超管 2 次查询；普通用户 6 次查询、3 轮往返），
+ * 避免按 MODULE_KEYS 逐个调 resolvePermission 造成 100+ SQL 的 N+1 风暴。
+ */
+export async function resolveLayoutPermissions(userId: string): Promise<{
+  isSuperAdmin: boolean;
+  visibleModules: Set<ModuleKey>;
+}> {
+  const [[user], superAdmin] = await Promise.all([
+    db
+      .select({ user_id: dingtalk_user.user_id, title: dingtalk_user.title })
+      .from(dingtalk_user)
+      .where(eq(dingtalk_user.user_id, userId)),
+    isSuperAdmin(userId),
+  ]);
+
+  if (!user) {
+    return { isSuperAdmin: false, visibleModules: new Set() };
+  }
+
+  if (superAdmin) {
+    return { isSuperAdmin: true, visibleModules: new Set(MODULE_KEYS) };
+  }
+
+  const [[posOverride], leaderRows, overrideRows] = await Promise.all([
+    db
+      .select({ position: user_position_override.position })
+      .from(user_position_override)
+      .where(eq(user_position_override.user_id, userId)),
+    db
+      .select({ dept_id: dept_leader.dept_id })
+      .from(dept_leader)
+      .where(eq(dept_leader.user_id, userId)),
+    db
+      .select({
+        module: auth_permission_override.module,
+        scope: auth_permission_override.scope,
+        points: auth_permission_override.points,
+      })
+      .from(auth_permission_override)
+      .where(
+        and(
+          eq(auth_permission_override.user_id, userId),
+          or(
+            isNull(auth_permission_override.expires_at),
+            gt(auth_permission_override.expires_at, new Date()),
+          ),
+        ),
+      ),
+  ]);
+
+  const position = posOverride?.position ?? user.title ?? "其他";
+  const candidatePositions = position === "其他" ? ["其他"] : [position, "其他"];
+  const roleRows = await db
+    .select({
+      position: role_default_permission.position,
+      module: role_default_permission.module,
+      scope: role_default_permission.scope,
+      points: role_default_permission.points,
+    })
+    .from(role_default_permission)
+    .where(inArray(role_default_permission.position, candidatePositions));
+
+  return {
+    isSuperAdmin: false,
+    visibleModules: resolveVisibleModulesFromRows({
+      position,
+      isDeptLeader: leaderRows.length > 0,
+      roleRows,
+      overrideRows,
+    }),
+  };
+}
+
 /**
  * 一次性算出某用户在 sidebar 上可见的 module 集合。
- * 可见 = scope !== "none" 或 开通了任意权限点。
+ * 可见 = scope !== "none" 或 开通了任意权限点（goals 需同时含 view 权限点）。
  */
 export async function resolveVisibleModules(userId: string): Promise<Set<ModuleKey>> {
-  const perms = await Promise.all(MODULE_KEYS.map((m) => resolvePermission(userId, m)));
-  const visible = new Set<ModuleKey>();
-  MODULE_KEYS.forEach((m, i) => {
-    const p = perms[i];
-    if (!p) return;
-    if (m === "goals") {
-      if (p.scope !== "none" && p.points.has("view")) visible.add(m);
-    } else if (p.scope !== "none" || p.points.size > 0) visible.add(m);
-  });
-  return visible;
+  const { visibleModules } = await resolveLayoutPermissions(userId);
+  return visibleModules;
 }

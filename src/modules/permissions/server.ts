@@ -10,6 +10,7 @@
 export {
   resolvePermission,
   isSuperAdmin,
+  resolveLayoutPermissions,
   resolveVisibleModules,
   mergePermissions,
   scopeAtLeast,
