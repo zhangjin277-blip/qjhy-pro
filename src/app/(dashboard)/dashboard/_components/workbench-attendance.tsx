@@ -20,11 +20,20 @@ const legends: [CalendarStatus, string][] = [
 export function WorkbenchAttendance({
   data,
   refreshKey,
+  tab: controlledTab,
+  onTabChange,
 }: {
   data: WorkbenchData;
   refreshKey: number;
+  tab?: "mine" | "team";
+  onTabChange?: (next: "mine" | "team") => void;
 }) {
-  const [tab, setTab] = useState("mine");
+  const [uncontrolledTab, setUncontrolledTab] = useState<"mine" | "team">("mine");
+  const tab = controlledTab ?? uncontrolledTab;
+  const setTab = (next: "mine" | "team") => {
+    setUncontrolledTab(next);
+    onTabChange?.(next);
+  };
   const [month, setMonth] = useState(data.today.slice(0, 7));
   const [calendar, setCalendar] = useState<PersonalCalendar | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -71,16 +80,13 @@ export function WorkbenchAttendance({
           {tab === "mine" ? "我的考勤" : "考勤概况"}
         </h2>
         <div className={base.segment}>
-          {[
-            ["mine", "我的"],
-            ["team", data.attendance.data?.scopeLabel === "全员范围" ? "全员" : "部门"],
-          ].map(([key, label]) => (
-            <button
-              type="button"
-              key={key}
-              aria-pressed={tab === key}
-              onClick={() => setTab(key ?? "mine")}
-            >
+          {(
+            [
+              ["mine", "我的"],
+              ["team", data.attendance.data?.scopeLabel === "全员范围" ? "全员" : "部门"],
+            ] as const
+          ).map(([key, label]) => (
+            <button type="button" key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
               {label}
             </button>
           ))}

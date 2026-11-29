@@ -30,6 +30,7 @@ export function Workbench() {
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState("overview");
   const [approvalTab, setApprovalTab] = useState("pending");
+  const [attendanceTab, setAttendanceTab] = useState<"mine" | "team">("mine");
   const [management, setManagement] = useState<ManagementData | null>(null);
   const [managementError, setManagementError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -170,7 +171,10 @@ export function Workbench() {
                 <button
                   type="button"
                   className={styles.todoChip}
-                  onClick={() => scrollToSection("workbench-attendance-wrap")}
+                  onClick={() => {
+                    setAttendanceTab("team");
+                    scrollToSection("workbench-attendance-wrap");
+                  }}
                 >
                   昨日考勤待核实
                   <strong>{pendingAttendanceCount}</strong>
@@ -214,7 +218,12 @@ export function Workbench() {
                     <WorkbenchNotices section={data.notices} reload={refresh} />
                   </div>
                   <div id="workbench-attendance-wrap">
-                    <WorkbenchAttendance data={data} refreshKey={refreshKey} />
+                    <WorkbenchAttendance
+                      data={data}
+                      refreshKey={refreshKey}
+                      tab={attendanceTab}
+                      onTabChange={setAttendanceTab}
+                    />
                   </div>
                   <section id="workbench-approvals" className={styles.panel}>
                     <header className={styles.panelHeader}>

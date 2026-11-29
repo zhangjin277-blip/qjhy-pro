@@ -18,14 +18,17 @@ describe("dashboard T+1 server cache", () => {
     expect(isHistoricalDateRange("2026-11-30", "2026-11-29")).toBe(false);
   });
 
-  it("按 DashboardScope 生成稳定且互不冲突的缓存键", () => {
+  it("按 DashboardScope 生成稳定且互不冲突的缓存键（含逗号 ID 不碰撞）", () => {
     expect(scopeCacheKey({ kind: "all" })).toBe("all");
     expect(scopeCacheKey({ kind: "reject" })).toBe("reject");
     expect(scopeCacheKey({ kind: "broker_ids", ids: ["b9", "b2", "b5"] })).toBe(
-      "broker_ids:b2,b5,b9",
+      'broker_ids:["b2","b5","b9"]',
     );
     expect(scopeCacheKey({ kind: "broker_ids", ids: ["b2", "b9"] })).not.toBe(
       scopeCacheKey({ kind: "broker_ids", ids: ["b2", "b5", "b9"] }),
+    );
+    expect(scopeCacheKey({ kind: "broker_ids", ids: ["a,b"] })).not.toBe(
+      scopeCacheKey({ kind: "broker_ids", ids: ["a", "b"] }),
     );
   });
 
@@ -67,5 +70,35 @@ describe("dashboard T+1 server cache", () => {
     expect(await withT1Cache({ key: "live", enabled: false, load })).toBe("a");
     expect(await withT1Cache({ key: "live", enabled: false, load })).toBe("b");
     expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("并发请求下较早发起的慢查询晚于刷新完成时，不会覆盖新缓存", async () => {
+    let resolveSlow: ((v: string) => void) | undefined;
+    const slowPromise = new Promise<string>((resolve) => {
+      resolveSlow = resolve;
+    });
+
+    const slowCall = withT1Cache({
+      key: "race",
+      enabled: true,
+      load: () => slowPromise,
+    });
+    const refreshCall = withT1Cache({
+      key: "race",
+      enabled: true,
+      bypass: true,
+      load: async () => "fresh-v2",
+    });
+
+    expect(await refreshCall).toBe("fresh-v2");
+    resolveSlow?.("stale-v1");
+    expect(await slowCall).toBe("stale-v1");
+
+    const afterRace = await withT1Cache({
+      key: "race",
+      enabled: true,
+      load: async () => "unexpected-v3",
+    });
+    expect(afterRace).toBe("fresh-v2");
   });
 });

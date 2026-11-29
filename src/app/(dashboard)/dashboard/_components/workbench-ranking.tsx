@@ -66,6 +66,7 @@ export function WorkbenchRanking({ refreshKey }: { refreshKey: number }) {
   const [pageSize, setPageSize] = useState(15);
   const [retry, setRetry] = useState(0);
   const strip = useRef<HTMLDivElement>(null);
+  const lastHandledRefreshRef = useRef(refreshKey);
   const [result, setResult] = useState<{
     key: string;
     data: WorkbenchRankingData | null;
@@ -88,9 +89,11 @@ export function WorkbenchRanking({ refreshKey }: { refreshKey: number }) {
   useEffect(() => {
     if (!valid) return;
     const controller = new AbortController();
+    const isManualRefresh = refreshKey !== lastHandledRefreshRef.current;
+    lastHandledRefreshRef.current = refreshKey;
     async function load() {
       try {
-        const refreshParam = refreshKey > 0 ? "&refresh=1" : "";
+        const refreshParam = isManualRefresh ? "&refresh=1" : "";
         const response = await fetch(`/api/workbench/live-ranking?${query}${refreshParam}`, {
           cache: "no-store",
           signal: controller.signal,
