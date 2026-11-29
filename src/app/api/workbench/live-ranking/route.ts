@@ -9,12 +9,15 @@ export async function GET(request: Request) {
   const defaultDate = yesterday.toISOString().slice(0, 10);
   try {
     return Response.json(
-      await getWorkbenchRanking({
-        project: params.get("project") ?? "ddz",
-        metric: params.get("metric") ?? "flow",
-        date_from: params.get("date_from") ?? defaultDate,
-        date_to: params.get("date_to") ?? defaultDate,
-      }),
+      await getWorkbenchRanking(
+        {
+          project: params.get("project") ?? "ddz",
+          metric: params.get("metric") ?? "flow",
+          date_from: params.get("date_from") ?? defaultDate,
+          date_to: params.get("date_to") ?? defaultDate,
+        },
+        { bypassCache: params.get("refresh") === "1" },
+      ),
       { headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error) {

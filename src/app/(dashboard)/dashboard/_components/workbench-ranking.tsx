@@ -90,7 +90,8 @@ export function WorkbenchRanking({ refreshKey }: { refreshKey: number }) {
     const controller = new AbortController();
     async function load() {
       try {
-        const response = await fetch(`/api/workbench/live-ranking?${query}`, {
+        const refreshParam = refreshKey > 0 ? "&refresh=1" : "";
+        const response = await fetch(`/api/workbench/live-ranking?${query}${refreshParam}`, {
           cache: "no-store",
           signal: controller.signal,
         });
@@ -108,7 +109,7 @@ export function WorkbenchRanking({ refreshKey }: { refreshKey: number }) {
     }
     void load();
     return () => controller.abort();
-  }, [key, query, valid]);
+  }, [key, query, refreshKey, valid]);
   useEffect(() => {
     if (!strip.current) return;
     const observer = new ResizeObserver(([entry]) => {

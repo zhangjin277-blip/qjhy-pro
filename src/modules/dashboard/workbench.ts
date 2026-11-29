@@ -1,29 +1,16 @@
 import "server-only";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "@/db/client";
-import { dingtalk_user, editing_task, live_account, procurement_item } from "@/db/schema";
+import { procurement_item } from "@/db/schema";
 import { getCurrentDingtalkUser } from "@/lib/auth/page-auth";
 import { businessDate } from "@/lib/business-date";
 import { AppError } from "@/lib/errors";
 import { resolvePermission } from "@/modules/permissions/server";
 import { requireProcurementAccess } from "@/modules/procurement/server";
-import {
-  buildEditingScopeWhere,
-  queryStatusCounts,
-  queryTodaySummary,
-} from "@/modules/editing-task/server";
 import { dispatchAttendanceRequest } from "@/modules/attendance/server";
-import { getCoreKpis } from "./queries";
-import { resolveDashboardScope } from "./scope";
 import { getWorkbenchNotices } from "./notices";
 import { attendanceSummarySchema, summarizeAttendance } from "./workbench-rules";
-import type {
-  ApprovalPreview,
-  VideoPreview,
-  VideoStage,
-  WorkbenchData,
-  WorkbenchSection,
-} from "./workbench-types";
+import type { ApprovalPreview, WorkbenchData, WorkbenchSection } from "./workbench-types";
 
 async function section<T>(label: string, load: () => Promise<T>): Promise<WorkbenchSection<T>> {
   try {
@@ -49,7 +36,7 @@ export async function getWorkbench(): Promise<WorkbenchData> {
   const yesterday = new Date(new Date(`${today}T00:00:00Z`).getTime() - 86400000)
     .toISOString()
     .slice(0, 10);
-  const [approvals, videos, attendance, notices, business] = await Promise.all([
+  const [approvals, attendance, notices] = await Promise.all([
     section("approvals", async () => {
       const { permission } = await requireProcurementAccess();
       const scope =
@@ -124,56 +111,6 @@ export async function getWorkbench(): Promise<WorkbenchData> {
         mine: mine.map(preview),
       };
     }),
-    section("videos", async () => {
-      const permission = identity.isEmergency
-        ? { scope: "all" as const }
-        : await resolvePermission(userId, "editing_workflow");
-      if (permission.scope === "none") throw new AppError("FORBIDDEN", "无剪辑权限", 403);
-      const whereClause = await buildEditingScopeWhere({ scope: permission.scope, userId });
-      const stages: VideoStage[] = ["uploaded", "editing", "review", "ready", "published"];
-      const [counts, daily, ...previews] = await Promise.all([
-        queryStatusCounts({ whereClause }),
-        queryTodaySummary({ whereClause, dateFrom: today, dateTo: today }),
-        ...stages.map((stage) =>
-          db
-            .select({
-              id: editing_task.id,
-              account: live_account.account_name,
-              product: live_account.product,
-              editor: dingtalk_user.name,
-              date: editing_task.material_date,
-              priority: editing_task.priority,
-            })
-            .from(editing_task)
-            .leftJoin(live_account, eq(live_account.id, editing_task.live_account_id))
-            .leftJoin(dingtalk_user, eq(dingtalk_user.user_id, editing_task.editor_user_id))
-            .where(
-              and(whereClause, isNull(editing_task.deleted_at), eq(editing_task.status, stage)),
-            )
-            .orderBy(
-              sql`CASE WHEN ${editing_task.priority} = 'urgent' THEN 0 ELSE 1 END`,
-              desc(editing_task.updated_at),
-            )
-            .limit(2),
-        ),
-      ]);
-      const tasks = Object.fromEntries(
-        stages.map((stage, i) => [
-          stage,
-          (previews[i] ?? []).map(
-            (row): VideoPreview => ({
-              id: row.id,
-              account: row.account || "未知账号",
-              product: row.product || "未分类",
-              editor: row.editor,
-              date: row.date.toISOString().slice(0, 10),
-              urgent: row.priority === "urgent",
-            }),
-          ),
-        ]),
-      ) as Record<VideoStage, VideoPreview[]>;
-      return { counts, today: daily, tasks };
-    }),
     section("attendance", async () => {
       const permission = identity.isEmergency
         ? { scope: "all" as const, points: new Set(["remark"]) }
@@ -202,13 +139,6 @@ export async function getWorkbench(): Promise<WorkbenchData> {
       };
     }),
     section("notices", getWorkbenchNotices),
-    section("business", async () => {
-      const scope = identity.isEmergency
-        ? { kind: "all" as const }
-        : await resolveDashboardScope(userId);
-      if (scope.kind === "reject") throw new AppError("FORBIDDEN", "无业务数据权限", 403);
-      return getCoreKpis(yesterday, yesterday, scope);
-    }),
   ]);
-  return { today, yesterday, approvals, videos, attendance, notices, business };
+  return { today, yesterday, approvals, attendance, notices };
 }

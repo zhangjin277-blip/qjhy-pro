@@ -9,25 +9,14 @@ const mocks = vi.hoisted(() => ({
   procurement: vi.fn(),
   notices: vi.fn(),
   dbSelect: vi.fn(),
-  videoCounts: vi.fn(),
   attendance: vi.fn(),
-  core: vi.fn(),
 }));
 vi.mock("@/lib/auth/page-auth", () => ({ getCurrentDingtalkUser: mocks.identity }));
 vi.mock("@/modules/permissions/server", () => ({ resolvePermission: mocks.permission }));
 vi.mock("@/modules/procurement/server", () => ({ requireProcurementAccess: mocks.procurement }));
-vi.mock("@/modules/editing-task/server", () => ({
-  buildEditingScopeWhere: vi.fn(),
-  queryStatusCounts: mocks.videoCounts,
-  queryTodaySummary: vi.fn(),
-}));
 vi.mock("@/modules/attendance/server", () => ({ dispatchAttendanceRequest: mocks.attendance }));
 vi.mock("@/db/client", () => ({ db: { select: mocks.dbSelect } }));
 vi.mock("@/modules/dashboard/notices", () => ({ getWorkbenchNotices: mocks.notices }));
-vi.mock("@/modules/dashboard/queries", () => ({ getCoreKpis: mocks.core }));
-vi.mock("@/modules/dashboard/scope", () => ({
-  resolveDashboardScope: vi.fn().mockResolvedValue({ kind: "reject" }),
-}));
 import { getWorkbench } from "@/modules/dashboard/workbench";
 
 beforeEach(() => {
@@ -48,14 +37,10 @@ describe("workbench authorization and failure isolation", () => {
   it("does not query restricted modules and keeps announcements available", async () => {
     const data = await getWorkbench();
     expect(data.approvals.data).toBeNull();
-    expect(data.videos.data).toBeNull();
     expect(data.attendance.data).toBeNull();
-    expect(data.business.data).toBeNull();
     expect(data.notices.data?.items).toEqual([]);
     expect(mocks.dbSelect).not.toHaveBeenCalled();
-    expect(mocks.videoCounts).not.toHaveBeenCalled();
     expect(mocks.attendance).not.toHaveBeenCalled();
-    expect(mocks.core).not.toHaveBeenCalled();
   });
   it("isolates a failed announcement store from the other panels", async () => {
     mocks.notices.mockRejectedValue(new Error("database unavailable"));

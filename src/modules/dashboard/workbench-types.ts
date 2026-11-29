@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { CoreKpiResponse } from "./types";
 
 export const noticeInputSchema = z.object({
   title: z.string().trim().min(1, "请填写公告标题").max(100),
@@ -40,11 +39,6 @@ export interface WorkbenchData {
     pending: ApprovalPreview[];
     mine: ApprovalPreview[];
   }>;
-  videos: WorkbenchSection<{
-    counts: Record<VideoStage, number>;
-    today: { uploadedToday: number; reviewToday: number; publishedToday: number };
-    tasks: Record<VideoStage, VideoPreview[]>;
-  }>;
   attendance: WorkbenchSection<{
     team: AttendanceBrief;
     mine: AttendanceBrief;
@@ -52,7 +46,6 @@ export interface WorkbenchData {
     scopeLabel: string;
   }>;
   notices: WorkbenchSection<{ items: WorkbenchNotice[]; canPublish: boolean }>;
-  business: WorkbenchSection<CoreKpiResponse>;
 }
 export interface ApprovalPreview {
   id: number;
