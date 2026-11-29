@@ -30,7 +30,6 @@ export function Workbench() {
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState("overview");
   const [approvalTab, setApprovalTab] = useState("pending");
-  const [attendanceTab, setAttendanceTab] = useState<"mine" | "team">("mine");
   const [management, setManagement] = useState<ManagementData | null>(null);
   const [managementError, setManagementError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -97,22 +96,8 @@ export function Workbench() {
     }
     window.history.replaceState(null, "", url.toString());
   }, []);
-  const scrollToSection = useCallback((id: string) => {
-    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
-
   const approvals = data?.approvals.data;
   const approvalRows = approvalTab === "pending" ? approvals?.pending : approvals?.mine;
-  const pendingApprovalCount = approvals?.canApprove ? approvals.pendingCount : 0;
-  const unreadNoticeCount = data?.notices.data?.items.filter((item) => !item.read).length ?? 0;
-  const pendingAttendanceCount = data?.attendance.data?.team.pending ?? 0;
-  const pendingEditingReviewCount =
-    management?.editors.data?.rows.reduce((sum, row) => sum + row.review, 0) ?? 0;
-  const hasTodoItems =
-    pendingApprovalCount > 0 ||
-    unreadNoticeCount > 0 ||
-    pendingAttendanceCount > 0 ||
-    pendingEditingReviewCount > 0;
   return (
     <div className={styles.workbench}>
       <header className={styles.heading}>
@@ -151,53 +136,6 @@ export function Workbench() {
               </button>
             </div>
           )}
-          {hasTodoItems && (
-            <div className={styles.todoBar} aria-label="今日待办">
-              <span className={styles.todoLabel}>今日待办</span>
-              {pendingApprovalCount > 0 && (
-                <button
-                  type="button"
-                  className={styles.todoChip}
-                  onClick={() => {
-                    setApprovalTab("pending");
-                    scrollToSection("workbench-approvals");
-                  }}
-                >
-                  待审批采购
-                  <strong>{pendingApprovalCount}</strong>
-                </button>
-              )}
-              {pendingAttendanceCount > 0 && (
-                <button
-                  type="button"
-                  className={styles.todoChip}
-                  onClick={() => {
-                    setAttendanceTab("team");
-                    scrollToSection("workbench-attendance-wrap");
-                  }}
-                >
-                  昨日考勤待核实
-                  <strong>{pendingAttendanceCount}</strong>
-                </button>
-              )}
-              {unreadNoticeCount > 0 && (
-                <button
-                  type="button"
-                  className={styles.todoChip}
-                  onClick={() => scrollToSection("workbench-notices-wrap")}
-                >
-                  未读公告
-                  <strong>{unreadNoticeCount}</strong>
-                </button>
-              )}
-              {pendingEditingReviewCount > 0 && (
-                <Link href="/editing" className={styles.todoChip}>
-                  待审核剪辑
-                  <strong>{pendingEditingReviewCount}</strong>
-                </Link>
-              )}
-            </div>
-          )}
           <div className={styles.panelGrid}>
             <div className={`${managementStyles.column} ${managementStyles.mainColumn}`}>
               <WorkbenchGoals refreshKey={refreshKey} />
@@ -214,17 +152,8 @@ export function Workbench() {
                 </div>
               ) : (
                 <>
-                  <div id="workbench-notices-wrap">
-                    <WorkbenchNotices section={data.notices} reload={refresh} />
-                  </div>
-                  <div id="workbench-attendance-wrap">
-                    <WorkbenchAttendance
-                      data={data}
-                      refreshKey={refreshKey}
-                      tab={attendanceTab}
-                      onTabChange={setAttendanceTab}
-                    />
-                  </div>
+                  <WorkbenchNotices section={data.notices} reload={refresh} />
+                  <WorkbenchAttendance data={data} refreshKey={refreshKey} />
                   <section id="workbench-approvals" className={styles.panel}>
                     <header className={styles.panelHeader}>
                       <h2>

@@ -54,47 +54,6 @@
   font-size: 11px;
   color: var(--wb-muted);
 }
-.todoBar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 14px;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--card);
-}
-.todoLabel {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--wb-muted);
-  margin-right: 4px;
-}
-.todoChip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: #f8fafc;
-  color: var(--foreground);
-  font-size: 12px;
-  text-decoration: none;
-  cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    background-color 0.15s ease;
-}
-.todoChip:hover {
-  border-color: #93c5fd;
-  background: #eff6ff;
-}
-.todoChip strong {
-  font-weight: 650;
-  color: #2563eb;
-}
 .reminders {
   margin-bottom: 18px;
 }
