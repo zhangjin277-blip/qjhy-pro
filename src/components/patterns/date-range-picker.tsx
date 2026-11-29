@@ -10,7 +10,24 @@ export interface DateRangeValue {
   to: string;
 }
 
-type Shortcut = "today" | "week" | "month" | "twoMonths";
+export const DEFAULT_ALL_FROM = "2020-01-01";
+
+export type DateShortcutKey =
+  | "today"
+  | "yesterday"
+  | "last7"
+  | "last30"
+  | "thisMonth"
+  | "lastMonth"
+  | "thisYear"
+  | "lastYear"
+  | "all";
+
+export interface DateShortcutItem {
+  key: DateShortcutKey;
+  label: string;
+  value: DateRangeValue;
+}
 
 function dateKey(value: Date): string {
   return `${value.getUTCFullYear()}-${String(value.getUTCMonth() + 1).padStart(2, "0")}-${String(value.getUTCDate()).padStart(2, "0")}`;
@@ -43,34 +60,90 @@ function monthLabel(value: Date): string {
   return `${value.getUTCFullYear()}年 ${value.getUTCMonth() + 1}月`;
 }
 
-function todayKey(): string {
-  const value = new Date();
-  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
-}
-
-function shortcutRange(key: Shortcut): DateRangeValue {
-  const today = new Date();
-  const to = todayKey();
-  if (key === "today") return { from: to, to };
-  if (key === "week")
-    return {
-      from: formatLocal(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6)),
-      to,
-    };
-  if (key === "month") {
-    return {
-      from: formatLocal(new Date(today.getFullYear(), today.getMonth() - 1, 1)),
-      to: formatLocal(new Date(today.getFullYear(), today.getMonth(), 0)),
-    };
-  }
-  return {
-    from: formatLocal(new Date(today.getFullYear(), today.getMonth() - 2, 1)),
-    to: formatLocal(new Date(today.getFullYear(), today.getMonth(), 0)),
-  };
+function todayKey(now = new Date()): string {
+  return formatLocal(now);
 }
 
 function formatLocal(value: Date): string {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+}
+
+function clampRange(range: DateRangeValue, maxDate?: string): DateRangeValue {
+  if (!maxDate) return range;
+  const to = range.to > maxDate ? maxDate : range.to;
+  const from = range.from > to ? to : range.from;
+  return { from, to };
+}
+
+export function buildDateShortcuts(options?: {
+  now?: Date;
+  allFrom?: string;
+  maxDate?: string;
+  singleDay?: boolean;
+}): DateShortcutItem[] {
+  const now = options?.now ?? new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const d = now.getDate();
+  const today = formatLocal(new Date(y, m, d));
+  const yesterday = formatLocal(new Date(y, m, d - 1));
+  const allFrom = options?.allFrom ?? DEFAULT_ALL_FROM;
+  const maxDate = options?.maxDate;
+
+  const items: DateShortcutItem[] = [
+    { key: "today", label: "今天", value: clampRange({ from: today, to: today }, maxDate) },
+    {
+      key: "yesterday",
+      label: "昨天",
+      value: clampRange({ from: yesterday, to: yesterday }, maxDate),
+    },
+    {
+      key: "last7",
+      label: "近 7 日",
+      value: clampRange({ from: formatLocal(new Date(y, m, d - 6)), to: today }, maxDate),
+    },
+    {
+      key: "last30",
+      label: "近 30 日",
+      value: clampRange({ from: formatLocal(new Date(y, m, d - 29)), to: today }, maxDate),
+    },
+    {
+      key: "thisMonth",
+      label: "本月",
+      value: clampRange({ from: formatLocal(new Date(y, m, 1)), to: today }, maxDate),
+    },
+    {
+      key: "lastMonth",
+      label: "上月",
+      value: clampRange(
+        { from: formatLocal(new Date(y, m - 1, 1)), to: formatLocal(new Date(y, m, 0)) },
+        maxDate,
+      ),
+    },
+    {
+      key: "thisYear",
+      label: "今年",
+      value: clampRange({ from: formatLocal(new Date(y, 0, 1)), to: today }, maxDate),
+    },
+    {
+      key: "lastYear",
+      label: "去年",
+      value: clampRange(
+        { from: formatLocal(new Date(y - 1, 0, 1)), to: formatLocal(new Date(y - 1, 11, 31)) },
+        maxDate,
+      ),
+    },
+    {
+      key: "all",
+      label: "全部",
+      value: clampRange({ from: allFrom, to: today }, maxDate),
+    },
+  ];
+
+  if (options?.singleDay) {
+    return items.filter((item) => item.key === "today" || item.key === "yesterday");
+  }
+  return items;
 }
 
 function displayRange(value: DateRangeValue): string {
@@ -136,10 +209,16 @@ export function DateRangePicker({
     setOpen(false);
   }
 
-  function chooseShortcut(key: Shortcut): void {
-    const next = shortcutRange(key);
-    setDraft(next);
-    onChange(next);
+  const shortcuts = buildDateShortcuts({ allFrom, maxDate, singleDay });
+
+  function chooseShortcut(item: DateShortcutItem): void {
+    if (item.key === "all" && onAll) {
+      onAll();
+      setOpen(false);
+      return;
+    }
+    setDraft(item.value);
+    onChange(item.value);
     setOpen(false);
   }
 
@@ -171,51 +250,65 @@ export function DateRangePicker({
             <div className="shrink-0 border-b border-slate-200 p-4 sm:w-[190px] sm:border-r sm:border-b-0">
               <div className="mb-3 text-sm font-semibold text-slate-800">快捷选择</div>
               <div className="grid grid-cols-3 gap-2 sm:grid-cols-2">
-                {presets
-                  ? presets.map((preset) => (
+                {presets ? (
+                  <>
+                    {presets.map((preset) => {
+                      const isActive =
+                        value.from === preset.value.from && value.to === preset.value.to;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            onChange(preset.value);
+                            setOpen(false);
+                          }}
+                          className={cn(
+                            "rounded-lg px-2 py-2 text-xs font-medium transition",
+                            isActive
+                              ? "bg-blue-600 text-white hover:bg-blue-700"
+                              : "bg-slate-100 text-slate-700 hover:bg-blue-50 hover:text-blue-700",
+                          )}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                    {(onAll || allFrom) && (
                       <button
-                        key={preset.label}
                         type="button"
                         onClick={() => {
-                          onChange(preset.value);
+                          if (onAll) onAll();
+                          else if (allFrom) onChange({ from: allFrom, to: todayKey() });
                           setOpen(false);
                         }}
                         className="rounded-lg bg-slate-100 px-2 py-2 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700"
                       >
-                        {preset.label}
+                        全部
                       </button>
-                    ))
-                  : (
-                      [
-                        ["today", "当天"],
-                        ["week", "前1周"],
-                        ["month", "前1个月"],
-                        ["twoMonths", "前2个月"],
-                      ] as const
-                    )
-                      .filter(([key]) => !singleDay || key === "today")
-                      .map(([key, text]) => (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => chooseShortcut(key)}
-                          className="rounded-lg bg-slate-100 px-2 py-2 text-xs font-medium text-slate-700 transition hover:bg-blue-50 hover:text-blue-700"
-                        >
-                          {text}
-                        </button>
-                      ))}
-                {(onAll || allFrom) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (onAll) onAll();
-                      else if (allFrom) onChange({ from: allFrom, to: todayKey() });
-                      setOpen(false);
-                    }}
-                    className="rounded-lg bg-slate-100 px-2 py-2 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700"
-                  >
-                    全部
-                  </button>
+                    )}
+                  </>
+                ) : (
+                  shortcuts.map((item) => {
+                    const isAllEmpty = item.key === "all" && !value.from && !value.to;
+                    const isActive =
+                      isAllEmpty || (value.from === item.value.from && value.to === item.value.to);
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => chooseShortcut(item)}
+                        className={cn(
+                          "rounded-lg px-2 py-2 text-xs font-medium transition",
+                          isActive
+                            ? "bg-blue-600 text-white hover:bg-blue-700"
+                            : "bg-slate-100 text-slate-700 hover:bg-blue-50 hover:text-blue-700",
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })
                 )}
               </div>
             </div>

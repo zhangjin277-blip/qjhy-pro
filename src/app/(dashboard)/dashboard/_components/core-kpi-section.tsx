@@ -108,7 +108,6 @@ export function CoreKpiSection({
               label="统计日期"
               value={{ from: rangeFrom, to: rangeTo }}
               onChange={onCustomChange}
-              presets={datePresets}
             />
             <PresetToolbar label={null}>
               {datePresets.map((item) => (

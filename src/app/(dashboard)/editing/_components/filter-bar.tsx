@@ -313,11 +313,6 @@ export function FilterBar({ products, editors, anchors, onNewTask }: FilterBarPr
         value={{ from: displayFrom, to: displayTo }}
         onChange={(next) => setCustomRange(next.from, next.to)}
         onAll={() => setRange("all")}
-        presets={[
-          { label: "今天", value: { from: todayStr, to: todayStr } },
-          { label: "近 7 天", value: { from: daysAgo(7), to: todayStr } },
-          { label: "近 30 天", value: { from: daysAgo(30), to: todayStr } },
-        ]}
       />
 
       <div className="flex-1" />

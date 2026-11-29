@@ -500,12 +500,6 @@ export function AiComicProject(): React.JSX.Element {
                 setVideoFrom(next.from);
                 setVideoTo(next.to);
               }}
-              presets={[
-                { label: "当天", value: { from: beijingDate(), to: beijingDate() } },
-                { label: "前1周", value: rangeFor("7") },
-                { label: "前1个月", value: rangeFor("month") },
-                { label: "前2个月", value: { from: dateOffset(-59), to: beijingDate() } },
-              ]}
             />
           </div>
         </header>
