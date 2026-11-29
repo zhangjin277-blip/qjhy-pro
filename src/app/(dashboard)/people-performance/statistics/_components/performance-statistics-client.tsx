@@ -58,6 +58,8 @@ const BANDS = [
 
 export function PerformanceStatisticsClient({ rows }: { rows: PerformanceScoreStatisticsRow[] }) {
   const [period, setPeriod] = useState("all");
+  const [department, setDepartment] = useState("all");
+  const [selectedBand, setSelectedBand] = useState<string | null>(null);
   const periods = useMemo(
     () =>
       [...new Map(rows.map((row) => [row.cycleLabel, row.periodStart])).entries()].sort((a, b) =>
@@ -65,19 +67,32 @@ export function PerformanceStatisticsClient({ rows }: { rows: PerformanceScoreSt
       ),
     [rows],
   );
+  const departments = useMemo(
+    () =>
+      [...new Set(rows.map((row) => row.department.trim()).filter(Boolean))].sort((a, b) =>
+        a.localeCompare(b, "zh-CN"),
+      ),
+    [rows],
+  );
   const filteredRows = useMemo(
-    () => (period === "all" ? rows : rows.filter((row) => row.cycleLabel === period)),
-    [period, rows],
+    () =>
+      rows.filter((row) => {
+        if (period !== "all" && row.cycleLabel !== period) return false;
+        if (department !== "all" && row.department !== department) return false;
+        return true;
+      }),
+    [department, period, rows],
   );
   const chartData = BANDS.map((band) => ({
     ...band,
     count: filteredRows.filter((row) => band.matches(row.score)).length,
   }));
   const scoredCount = filteredRows.filter((row) => row.score !== null).length;
+  const visibleBands = selectedBand ? BANDS.filter((band) => band.key === selectedBand) : BANDS;
 
   return (
     <div className="min-w-0 space-y-4 px-1 py-1 md:px-1.5 md:py-1.5">
-      <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-2">
         <div className="flex items-center gap-3">
           <Link
             href="/people-performance"
@@ -88,24 +103,43 @@ export function PerformanceStatisticsClient({ rows }: { rows: PerformanceScoreSt
           </Link>
           <div>
             <h1 className="text-base font-semibold text-slate-900">绩效统计分析</h1>
-            <p className="text-xs text-muted-foreground">按考核周期查看最终评分分布</p>
+            <p className="text-xs text-muted-foreground">
+              按考核周期与部门查看评分分布，点击柱状图可下钻对应分数段
+            </p>
           </div>
         </div>
-        <Select value={period} onValueChange={(value) => setPeriod(value ?? "all")}>
-          <SelectTrigger className="w-[190px]">
-            <SelectValue>
-              {(value) => (value === "all" ? "全部考核周期" : value || "考核周期")}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">全部考核周期</SelectItem>
-            {periods.map(([label]) => (
-              <SelectItem key={label} value={label}>
-                {label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={department} onValueChange={(value) => setDepartment(value ?? "all")}>
+            <SelectTrigger className="w-[180px]">
+              <SelectValue>
+                {(value) => (value === "all" ? "全部部门" : value || "部门")}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部部门</SelectItem>
+              {departments.map((dept) => (
+                <SelectItem key={dept} value={dept}>
+                  {dept}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select value={period} onValueChange={(value) => setPeriod(value ?? "all")}>
+            <SelectTrigger className="w-[190px]">
+              <SelectValue>
+                {(value) => (value === "all" ? "全部考核周期" : value || "考核周期")}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部考核周期</SelectItem>
+              {periods.map(([label]) => (
+                <SelectItem key={label} value={label}>
+                  {label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
       <section className="rounded-md border bg-white p-5">
@@ -113,6 +147,15 @@ export function PerformanceStatisticsClient({ rows }: { rows: PerformanceScoreSt
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <BarChart3 className="size-4 text-blue-600" />
             评分分布
+            {selectedBand && (
+              <button
+                type="button"
+                onClick={() => setSelectedBand(null)}
+                className="ml-2 rounded-full bg-blue-50 px-2 py-0.5 text-xs font-normal text-blue-700 hover:bg-blue-100"
+              >
+                清除分数段筛选 ×
+              </button>
+            )}
           </div>
           <span className="text-xs text-muted-foreground">
             共 {filteredRows.length} 人，已评分 {scoredCount} 人
@@ -125,9 +168,23 @@ export function PerformanceStatisticsClient({ rows }: { rows: PerformanceScoreSt
               <XAxis dataKey="label" tick={{ fill: "#64748b", fontSize: 12 }} />
               <YAxis allowDecimals={false} tick={{ fill: "#64748b", fontSize: 12 }} />
               <Tooltip formatter={(value) => [`${value} 人`, "人数"]} />
-              <Bar dataKey="count" name="人数" radius={[4, 4, 0, 0]}>
+              <Bar
+                dataKey="count"
+                name="人数"
+                radius={[4, 4, 0, 0]}
+                className="cursor-pointer"
+                onClick={(entry) => {
+                  const key = typeof entry?.key === "string" ? entry.key : null;
+                  if (!key) return;
+                  setSelectedBand((prev) => (prev === key ? null : key));
+                }}
+              >
                 {chartData.map((entry) => (
-                  <Cell key={entry.key} fill={entry.color} />
+                  <Cell
+                    key={entry.key}
+                    fill={entry.color}
+                    fillOpacity={selectedBand && selectedBand !== entry.key ? 0.3 : 1}
+                  />
                 ))}
               </Bar>
             </BarChart>
@@ -136,30 +193,53 @@ export function PerformanceStatisticsClient({ rows }: { rows: PerformanceScoreSt
       </section>
 
       <section className="rounded-md border bg-white p-5">
-        <h2 className="mb-3 text-sm font-semibold text-slate-900">人员明细</h2>
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-          {BANDS.map((band) => {
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-900">
+            人员明细
+            {selectedBand ? ` · ${BANDS.find((b) => b.key === selectedBand)?.label ?? ""}` : ""}
+          </h2>
+          <span className="text-xs text-muted-foreground">点击姓名可直达个人绩效详情</span>
+        </div>
+        <div
+          className={
+            selectedBand ? "grid gap-3 md:grid-cols-1" : "grid gap-3 md:grid-cols-2 xl:grid-cols-5"
+          }
+        >
+          {visibleBands.map((band) => {
             const bandRows = filteredRows.filter((row) => band.matches(row.score));
             return (
               <div key={band.key} className="rounded-md border border-slate-200 p-3">
-                <div className="flex items-center justify-between border-b pb-2 text-sm font-medium">
+                <button
+                  type="button"
+                  onClick={() => setSelectedBand((prev) => (prev === band.key ? null : band.key))}
+                  className="flex w-full items-center justify-between border-b pb-2 text-left text-sm font-medium hover:opacity-80"
+                >
                   <span style={{ color: band.color }}>{band.label}</span>
                   <span>{bandRows.length}人</span>
-                </div>
+                </button>
                 <div className="mt-2 space-y-1.5 text-xs text-slate-600">
                   {bandRows.length === 0 ? (
                     <div className="text-muted-foreground">暂无人员</div>
                   ) : (
                     bandRows.map((row) => (
-                      <div
+                      <Link
                         key={`${row.cycleId}:${row.userId}`}
-                        className="flex justify-between gap-2"
+                        href={`/people-performance?user=${encodeURIComponent(row.userId)}`}
+                        className="flex items-center justify-between gap-2 rounded px-1 py-0.5 hover:bg-blue-50 hover:text-blue-700"
                       >
-                        <span className="truncate">{row.name}</span>
-                        <span className="font-medium text-slate-900">
+                        <span className="truncate">
+                          {row.name}
+                          {selectedBand && row.department ? (
+                            <span className="ml-1.5 text-[11px] text-muted-foreground">
+                              {row.department}
+                              {row.title ? ` · ${row.title}` : ""}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="shrink-0 font-medium text-slate-900">
                           {row.score === null ? "待评分" : row.score}
                         </span>
-                      </div>
+                      </Link>
                     ))
                   )}
                 </div>

@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
+import { businessDate } from "@/lib/business-date";
 import {
   AlertTriangle,
   ChevronRight,
@@ -86,7 +87,48 @@ export function PeoplePerformanceClient({
   const [confirmBulkSelfReview, setConfirmBulkSelfReview] = useState(false);
   const [bulkAdvancing, startBulkAdvancing] = useTransition();
   const router = useRouter();
-  const today = new Date().toISOString().slice(0, 10);
+  const [urlReady, setUrlReady] = useState(false);
+  const today = businessDate();
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get("q");
+    const st = params.get("status");
+    const sg = params.get("stage");
+    const tt = params.get("title");
+    const cp = params.get("cycle");
+    const ma = params.get("myAction");
+    const qf = params.get("quick");
+    const showAll = params.get("showUnconfigured");
+    if (q) setQuery(q);
+    if (st) setStatus(st);
+    if (sg) setStage(sg);
+    if (tt) setTitle(tt);
+    if (cp) setCyclePeriod(cp);
+    if (ma === "needed") setMyAction("needed");
+    if (qf === "probation" || qf === "pending" || qf === "overdue") setQuickFilter(qf);
+    if (showAll === "1") setHideUnconfigured(false);
+    setUrlReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!urlReady) return;
+    const url = new URL(window.location.href);
+    const setOrDelete = (key: string, val: string, defaultVal: string) => {
+      if (val && val !== defaultVal) url.searchParams.set(key, val);
+      else url.searchParams.delete(key);
+    };
+    setOrDelete("q", query.trim(), "");
+    setOrDelete("status", status, "all");
+    setOrDelete("stage", stage, "all");
+    setOrDelete("title", title, "all");
+    setOrDelete("cycle", cyclePeriod, "all");
+    setOrDelete("myAction", myAction, "all");
+    setOrDelete("quick", quickFilter, "all");
+    if (!hideUnconfigured) url.searchParams.set("showUnconfigured", "1");
+    else url.searchParams.delete("showUnconfigured");
+    window.history.replaceState(null, "", url.toString());
+  }, [cyclePeriod, hideUnconfigured, myAction, query, quickFilter, stage, status, title, urlReady]);
   const titleOptions = useMemo(
     () =>
       [...new Set(initialRows.map((row) => row.title?.trim()).filter(Boolean) as string[])].sort(
@@ -354,7 +396,15 @@ export function PeoplePerformanceClient({
             </Button>
             {canManageProfiles && (
               <>
-                <Button size="sm" variant="outline" disabled={visibleRows.length === 0} onClick={downloadResults}><FileSpreadsheet />导出结果</Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={visibleRows.length === 0}
+                  onClick={downloadResults}
+                >
+                  <FileSpreadsheet />
+                  导出结果
+                </Button>
                 <Button size="sm" variant="outline" onClick={() => setSpreadsheetOpen(true)}>
                   <FileSpreadsheet />
                   表格导入

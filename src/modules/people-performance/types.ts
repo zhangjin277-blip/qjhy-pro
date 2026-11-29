@@ -26,6 +26,8 @@ export interface PeopleListRow {
 export interface PerformanceScoreStatisticsRow {
   userId: string;
   name: string;
+  title: string | null;
+  department: string;
   cycleId: string;
   cycleLabel: string;
   periodStart: string;

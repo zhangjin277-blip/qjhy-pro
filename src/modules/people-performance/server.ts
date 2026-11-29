@@ -19,6 +19,8 @@ import {
 import { AppError } from "@/lib/errors";
 
 import { resolvePerformanceAccess } from "./authz";
+export { resolvePerformanceAccess };
+export type PerformanceAccess = Awaited<ReturnType<typeof resolvePerformanceAccess>>;
 import { isPerformanceActionAssignedToUser } from "./action-assignment";
 import { selectCurrentCycle } from "./cycle-selection";
 import {
@@ -154,13 +156,15 @@ function canSeePerson(
   return managerUserId === access.userId || skipManagerUserId === access.userId;
 }
 
-export async function listPeoplePerformance(): Promise<PeopleListRow[]> {
-  const access = await resolvePerformanceAccess();
+export async function listPeoplePerformance(
+  existingAccess?: PerformanceAccess,
+): Promise<PeopleListRow[]> {
+  const access = existingAccess ?? (await resolvePerformanceAccess());
   if (access.scope === "none" && !access.manageProfiles && !access.calibrate && !access.manageAll) {
     return [];
   }
 
-  const [people, departments, cycles] = await Promise.all([
+  const [people, departments] = await Promise.all([
     db
       .select({
         userId: dingtalk_user.user_id,
@@ -196,8 +200,7 @@ export async function listPeoplePerformance(): Promise<PeopleListRow[]> {
           sql`COALESCE(${user_position_override.position}, NULLIF(${dingtalk_user.title}, ''), CASE WHEN ${live_anchor.dingtalk_user_id} IS NOT NULL THEN '主播' ELSE '' END) <> '主播'`,
         ),
       )
-      .orderBy(asc(dingtalk_user.name))
-      .limit(1000),
+      .orderBy(asc(dingtalk_user.name)),
     db
       .select({
         id: dingtalk_dept.dept_id,
@@ -205,108 +208,229 @@ export async function listPeoplePerformance(): Promise<PeopleListRow[]> {
         parentId: dingtalk_dept.parent_id,
       })
       .from(dingtalk_dept),
-    db
-      .select({
-        id: performance_cycle.id,
-        userId: performance_cycle.user_id,
-        label: performance_cycle.label,
-        kind: performance_cycle.kind,
-        stage: performance_cycle.stage,
-        periodEnd: performance_cycle.period_end,
-        periodStart: performance_cycle.period_start,
-        managerUserId: performance_cycle.manager_user_id,
-        skipManagerUserId: performance_cycle.skip_manager_user_id,
-      })
-      .from(performance_cycle)
-      .where(ne(performance_cycle.kind, "quarterly"))
-      .orderBy(desc(performance_cycle.period_start)),
   ]);
 
   const deptMap = new Map(departments.map((dept) => [dept.id, dept.name]));
   const allowedDepartmentIds = resolvePerformanceDepartmentIds(departments);
+  const visiblePeople = people.filter(
+    (person) =>
+      belongsToPerformanceDepartment(person.deptIds, allowedDepartmentIds) &&
+      canSeePerson(access, person.userId, person.managerUserId, person.skipManagerUserId),
+  );
+  if (visiblePeople.length === 0) return [];
+
+  const visibleUserIds = visiblePeople.map((person) => person.userId);
+  const cycles = await db
+    .select({
+      id: performance_cycle.id,
+      userId: performance_cycle.user_id,
+      label: performance_cycle.label,
+      kind: performance_cycle.kind,
+      stage: performance_cycle.stage,
+      periodEnd: performance_cycle.period_end,
+      periodStart: performance_cycle.period_start,
+      managerUserId: performance_cycle.manager_user_id,
+      skipManagerUserId: performance_cycle.skip_manager_user_id,
+    })
+    .from(performance_cycle)
+    .where(
+      and(
+        inArray(performance_cycle.user_id, visibleUserIds),
+        ne(performance_cycle.kind, "quarterly"),
+      ),
+    )
+    .orderBy(desc(performance_cycle.period_start));
+
   const cyclesByUser = new Map<string, (typeof cycles)[number][]>();
   for (const cycle of cycles) {
     const items = cyclesByUser.get(cycle.userId) ?? [];
     items.push(cycle);
     cyclesByUser.set(cycle.userId, items);
   }
+  const today = todayInShanghai();
 
-  return people
-    .filter(
-      (person) =>
-        belongsToPerformanceDepartment(person.deptIds, allowedDepartmentIds) &&
-        canSeePerson(access, person.userId, person.managerUserId, person.skipManagerUserId),
-    )
-    .map((person) => {
-      const cycle = selectCurrentCycle(
-        cyclesByUser.get(person.userId) ?? [],
-        person.employmentStatus,
-        todayInShanghai(),
-      );
-      return {
-        userId: person.userId,
+  return visiblePeople.map((person) => {
+    const cycle = selectCurrentCycle(
+      cyclesByUser.get(person.userId) ?? [],
+      person.employmentStatus,
+      today,
+    );
+    return {
+      userId: person.userId,
+      name: person.name,
+      title: person.title,
+      department: person.deptIds.map((id) => deptMap.get(id) ?? id).join(" / "),
+      managerName: person.managerName,
+      skipManagerName: person.skipManagerName,
+      hireDate: person.hireDate,
+      employmentStatus: person.employmentStatus,
+      probationMonths: person.probationMonths,
+      currentCycleId: cycle?.id ?? null,
+      currentCycleLabel: cycle?.label ?? null,
+      currentStage: cycle?.stage ?? null,
+      periodEnd: cycle?.periodEnd ?? null,
+      overdueDate: cycle ? addDays(cycle.periodEnd, cycle.kind === "monthly" ? 11 : 1) : null,
+      needsMyAction: cycle
+        ? isPerformanceActionAssignedToUser(access, {
+            stage: cycle.stage,
+            userId: cycle.userId,
+            managerUserId: cycle.managerUserId,
+            skipManagerUserId: cycle.skipManagerUserId,
+          })
+        : false,
+    } satisfies PeopleListRow;
+  });
+}
+
+export async function getPerformanceScoreStatistics(
+  existingAccess?: PerformanceAccess,
+): Promise<PerformanceScoreStatisticsRow[]> {
+  const access = existingAccess ?? (await resolvePerformanceAccess());
+  if (access.scope === "none" && !access.manageProfiles && !access.calibrate && !access.manageAll) {
+    return [];
+  }
+
+  const [people, departments] = await Promise.all([
+    db
+      .select({
+        userId: dingtalk_user.user_id,
+        name: dingtalk_user.name,
+        title: sql<
+          string | null
+        >`COALESCE(${user_position_override.position}, NULLIF(${dingtalk_user.title}, ''))`,
+        deptIds: dingtalk_user.dept_ids,
+        managerUserId: people_performance_profile.manager_user_id,
+        skipManagerUserId: people_performance_profile.skip_manager_user_id,
+      })
+      .from(dingtalk_user)
+      .leftJoin(live_anchor, eq(live_anchor.dingtalk_user_id, dingtalk_user.user_id))
+      .leftJoin(user_position_override, eq(user_position_override.user_id, dingtalk_user.user_id))
+      .leftJoin(
+        people_performance_profile,
+        eq(people_performance_profile.user_id, dingtalk_user.user_id),
+      )
+      .where(
+        and(
+          eq(dingtalk_user.active, true),
+          eq(dingtalk_user.is_external, false),
+          sql`COALESCE(${user_position_override.position}, NULLIF(${dingtalk_user.title}, ''), CASE WHEN ${live_anchor.dingtalk_user_id} IS NOT NULL THEN '主播' ELSE '' END) <> '主播'`,
+        ),
+      )
+      .orderBy(asc(dingtalk_user.name)),
+    db
+      .select({
+        id: dingtalk_dept.dept_id,
+        name: dingtalk_dept.name,
+        parentId: dingtalk_dept.parent_id,
+      })
+      .from(dingtalk_dept),
+  ]);
+
+  const deptMap = new Map(departments.map((dept) => [dept.id, dept.name]));
+  const allowedDepartmentIds = resolvePerformanceDepartmentIds(departments);
+  const visiblePeople = people.filter(
+    (person) =>
+      belongsToPerformanceDepartment(person.deptIds, allowedDepartmentIds) &&
+      canSeePerson(access, person.userId, person.managerUserId, person.skipManagerUserId),
+  );
+  if (visiblePeople.length === 0) return [];
+
+  const personMeta = new Map(
+    visiblePeople.map((person) => [
+      person.userId,
+      {
         name: person.name,
         title: person.title,
         department: person.deptIds.map((id) => deptMap.get(id) ?? id).join(" / "),
-        managerName: person.managerName,
-        skipManagerName: person.skipManagerName,
-        hireDate: person.hireDate,
-        employmentStatus: person.employmentStatus,
-        probationMonths: person.probationMonths,
-        currentCycleId: cycle?.id ?? null,
-        currentCycleLabel: cycle?.label ?? null,
-        currentStage: cycle?.stage ?? null,
-        periodEnd: cycle?.periodEnd ?? null,
-        overdueDate: cycle ? addDays(cycle.periodEnd, cycle.kind === "monthly" ? 11 : 1) : null,
-        needsMyAction: cycle
-          ? isPerformanceActionAssignedToUser(access, {
-              stage: cycle.stage,
-              userId: cycle.userId,
-              managerUserId: cycle.managerUserId,
-              skipManagerUserId: cycle.skipManagerUserId,
-            })
-          : false,
-      } satisfies PeopleListRow;
-    });
-}
-
-export async function getPerformanceScoreStatistics(): Promise<PerformanceScoreStatisticsRow[]> {
-  const people = await listPeoplePerformance();
-  const userIds = people.map((person) => person.userId);
-  if (userIds.length === 0) return [];
+      },
+    ]),
+  );
+  const userIds = visiblePeople.map((person) => person.userId);
 
   const rows = await db
     .select({
       userId: performance_cycle.user_id,
-      name: dingtalk_user.name,
       cycleId: performance_cycle.id,
       cycleLabel: performance_cycle.label,
       periodStart: performance_cycle.period_start,
       score: performance_cycle.final_score,
     })
     .from(performance_cycle)
-    .innerJoin(dingtalk_user, eq(dingtalk_user.user_id, performance_cycle.user_id))
     .where(
       and(inArray(performance_cycle.user_id, userIds), ne(performance_cycle.kind, "quarterly")),
     )
-    .orderBy(desc(performance_cycle.period_start), asc(dingtalk_user.name));
+    .orderBy(desc(performance_cycle.period_start));
 
-  return rows.map((row) => ({
-    userId: row.userId,
-    name: row.name,
-    cycleId: row.cycleId,
-    cycleLabel: row.cycleLabel,
-    periodStart: row.periodStart,
-    score: row.score === null ? null : Number(row.score),
-  }));
+  return rows
+    .map((row) => {
+      const meta = personMeta.get(row.userId);
+      return {
+        userId: row.userId,
+        name: meta?.name ?? row.userId,
+        title: meta?.title ?? null,
+        department: meta?.department ?? "",
+        cycleId: row.cycleId,
+        cycleLabel: row.cycleLabel,
+        periodStart: row.periodStart,
+        score: row.score === null ? null : Number(row.score),
+      };
+    })
+    .sort(
+      (a, b) => b.periodStart.localeCompare(a.periodStart) || a.name.localeCompare(b.name, "zh-CN"),
+    );
 }
 
 export async function getPeoplePerformanceDetail(userId: string): Promise<PeoplePerformanceDetail> {
   const access = await resolvePerformanceAccess();
-  const person = (await listPeoplePerformance()).find((row) => row.userId === userId);
-  if (!person) throw new AppError("PERFORMANCE_PERSON_NOT_FOUND", "人员不存在或无权查看", 404);
+  if (access.scope === "none" && !access.manageProfiles && !access.calibrate && !access.manageAll) {
+    throw new AppError("PERFORMANCE_PERSON_NOT_FOUND", "人员不存在或无权查看", 404);
+  }
 
-  const [profileRows, cycleRows, managerRows] = await Promise.all([
+  const [personRows, departments, profileRows, cycleRows, managerRows] = await Promise.all([
+    db
+      .select({
+        userId: dingtalk_user.user_id,
+        name: dingtalk_user.name,
+        title: sql<
+          string | null
+        >`COALESCE(${user_position_override.position}, NULLIF(${dingtalk_user.title}, ''))`,
+        deptIds: dingtalk_user.dept_ids,
+        managerUserId: people_performance_profile.manager_user_id,
+        managerName: manager.name,
+        skipManagerUserId: people_performance_profile.skip_manager_user_id,
+        skipManagerName: skipManager.name,
+        hireDate: people_performance_profile.hire_date,
+        employmentStatus: people_performance_profile.employment_status,
+        probationMonths: people_performance_profile.probation_months,
+      })
+      .from(dingtalk_user)
+      .leftJoin(live_anchor, eq(live_anchor.dingtalk_user_id, dingtalk_user.user_id))
+      .leftJoin(user_position_override, eq(user_position_override.user_id, dingtalk_user.user_id))
+      .leftJoin(
+        people_performance_profile,
+        eq(people_performance_profile.user_id, dingtalk_user.user_id),
+      )
+      .leftJoin(manager, eq(manager.user_id, people_performance_profile.manager_user_id))
+      .leftJoin(
+        skipManager,
+        eq(skipManager.user_id, people_performance_profile.skip_manager_user_id),
+      )
+      .where(
+        and(
+          eq(dingtalk_user.user_id, userId),
+          eq(dingtalk_user.active, true),
+          eq(dingtalk_user.is_external, false),
+          sql`COALESCE(${user_position_override.position}, NULLIF(${dingtalk_user.title}, ''), CASE WHEN ${live_anchor.dingtalk_user_id} IS NOT NULL THEN '主播' ELSE '' END) <> '主播'`,
+        ),
+      )
+      .limit(1),
+    db
+      .select({
+        id: dingtalk_dept.dept_id,
+        name: dingtalk_dept.name,
+        parentId: dingtalk_dept.parent_id,
+      })
+      .from(dingtalk_dept),
     db
       .select()
       .from(people_performance_profile)
@@ -316,8 +440,64 @@ export async function getPeoplePerformanceDetail(userId: string): Promise<People
       .from(performance_cycle)
       .where(eq(performance_cycle.user_id, userId))
       .orderBy(desc(performance_cycle.period_start), desc(performance_cycle.sequence)),
-    listPerformanceManagerOptions(),
+    access.manageProfiles ? listPerformanceManagerOptions() : Promise.resolve([]),
   ]);
+
+  const rawPerson = personRows[0];
+  const allowedDepartmentIds = resolvePerformanceDepartmentIds(departments);
+  if (
+    !rawPerson ||
+    !belongsToPerformanceDepartment(rawPerson.deptIds, allowedDepartmentIds) ||
+    !canSeePerson(access, rawPerson.userId, rawPerson.managerUserId, rawPerson.skipManagerUserId)
+  ) {
+    throw new AppError("PERFORMANCE_PERSON_NOT_FOUND", "人员不存在或无权查看", 404);
+  }
+
+  const deptMap = new Map(departments.map((dept) => [dept.id, dept.name]));
+  const nonQuarterlyCycles = cycleRows
+    .filter((cycle) => cycle.kind !== "quarterly")
+    .map((cycle) => ({
+      id: cycle.id,
+      userId: cycle.user_id,
+      label: cycle.label,
+      kind: cycle.kind,
+      stage: cycle.stage,
+      periodEnd: cycle.period_end,
+      periodStart: cycle.period_start,
+      managerUserId: cycle.manager_user_id,
+      skipManagerUserId: cycle.skip_manager_user_id,
+    }));
+  const currentCycle = selectCurrentCycle(
+    nonQuarterlyCycles,
+    rawPerson.employmentStatus,
+    todayInShanghai(),
+  );
+  const person: PeopleListRow = {
+    userId: rawPerson.userId,
+    name: rawPerson.name,
+    title: rawPerson.title,
+    department: rawPerson.deptIds.map((id) => deptMap.get(id) ?? id).join(" / "),
+    managerName: rawPerson.managerName,
+    skipManagerName: rawPerson.skipManagerName,
+    hireDate: rawPerson.hireDate,
+    employmentStatus: rawPerson.employmentStatus,
+    probationMonths: rawPerson.probationMonths,
+    currentCycleId: currentCycle?.id ?? null,
+    currentCycleLabel: currentCycle?.label ?? null,
+    currentStage: currentCycle?.stage ?? null,
+    periodEnd: currentCycle?.periodEnd ?? null,
+    overdueDate: currentCycle
+      ? addDays(currentCycle.periodEnd, currentCycle.kind === "monthly" ? 11 : 1)
+      : null,
+    needsMyAction: currentCycle
+      ? isPerformanceActionAssignedToUser(access, {
+          stage: currentCycle.stage,
+          userId: currentCycle.userId,
+          managerUserId: currentCycle.managerUserId,
+          skipManagerUserId: currentCycle.skipManagerUserId,
+        })
+      : false,
+  };
   const profile = profileRows[0];
   const cycleIds = cycleRows.map((cycle) => cycle.id);
   const [goalRows, eventRows] = await Promise.all([

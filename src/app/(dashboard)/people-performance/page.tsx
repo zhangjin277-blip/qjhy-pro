@@ -2,12 +2,12 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { BarChart3 } from "lucide-react";
 
-import { getCurrentDingtalkUser } from "@/lib/auth/page-auth";
+import { AppError } from "@/lib/errors";
 import {
   listPeoplePerformance,
   listPerformanceManagerOptions,
+  resolvePerformanceAccess,
 } from "@/modules/people-performance/server";
-import { resolvePermission } from "@/modules/permissions/server";
 
 import { PeoplePerformanceClient } from "./_components/people-performance-client";
 
@@ -16,23 +16,24 @@ export default async function PeoplePerformancePage({
 }: {
   searchParams: Promise<{ user?: string }>;
 }) {
-  const identity = await getCurrentDingtalkUser();
-  if (identity.kind === "unauth") redirect("/login");
-  if (identity.kind === "user_not_synced") {
-    return <div className="p-8 text-sm text-muted-foreground">当前钉钉账号未同步。</div>;
+  let access;
+  try {
+    access = await resolvePerformanceAccess();
+  } catch (error) {
+    if (error instanceof AppError && error.httpStatus === 401) redirect("/login");
+    return (
+      <div className="p-8 text-sm text-muted-foreground">
+        {error instanceof AppError ? error.message : "当前钉钉账号未同步。"}
+      </div>
+    );
   }
-  let canManageProfiles = identity.isEmergency;
-  let canManageProcess = identity.isEmergency;
-  if (!identity.isEmergency) {
-    const permission = await resolvePermission(identity.dingtalkUserId, "people_performance");
-    if (permission.scope === "none" && permission.points.size === 0) {
-      return <div className="p-8 text-sm text-muted-foreground">暂无人员绩效板块权限。</div>;
-    }
-    canManageProfiles = permission.points.has("manage_profiles");
-    canManageProcess = permission.points.has("manage_process");
+  if (access.scope === "none" && !access.manageProfiles && !access.calibrate && !access.manageAll) {
+    return <div className="p-8 text-sm text-muted-foreground">暂无人员绩效板块权限。</div>;
   }
+  const canManageProfiles = access.manageProfiles;
+  const canManageProcess = access.manageAll;
   const [rows, managerOptions, params] = await Promise.all([
-    listPeoplePerformance(),
+    listPeoplePerformance(access),
     canManageProfiles ? listPerformanceManagerOptions() : Promise.resolve([]),
     searchParams,
   ]);
