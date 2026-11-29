@@ -1,5 +1,12 @@
-export type { Goal, GoalDefinition, GoalList, GoalRevision } from "./types";
-export type { GoalBinding, GoalSourceResult } from "./types";
+export type {
+  Goal,
+  GoalDefinition,
+  GoalList,
+  GoalRevision,
+  GoalBinding,
+  GoalSourceResult,
+  PersonalTeamOption,
+} from "./types";
 export {
   DOUYIN_GOAL_GROUPS,
   BUYU_GOAL_GROUPS,
@@ -10,4 +17,14 @@ export {
   metricOption,
 } from "./catalog";
 export type { GoalMetricOption } from "./catalog";
-export { formatGoalValue, goalProgress, periodBounds } from "./rules";
+export {
+  formatGoalValue,
+  goalProgress,
+  periodBounds,
+  allocationBindingKey,
+  validateMetricWeights,
+} from "./rules";
+export { groupGoals, type GoalGroup } from "./presentation";
+export { pendingTeamMetricGoals } from "./team-publication";
+export { supportsTeamSplit, sameTeamMetric } from "./team-allocation";
+export { goalMetricWeights } from "./weights";

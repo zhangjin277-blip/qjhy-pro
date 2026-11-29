@@ -13,6 +13,10 @@ export function GoalPeriodPicker({
   const year = value.slice(0, 4);
   const part = value.slice(5);
   const quarterly = part.startsWith("Q");
+  const currentYear = new Date().getFullYear();
+  const minYear = Math.min(2024, Number(year) || currentYear);
+  const maxYear = Math.max(currentYear + 2, Number(year) || currentYear);
+  const yearOptions = Array.from({ length: maxYear - minYear + 1 }, (_, i) => minYear + i);
   return (
     <fieldset className={styles.periodField} disabled={disabled}>
       <legend>周期</legend>
@@ -38,7 +42,7 @@ export function GoalPeriodPicker({
           value={year}
           onChange={(e) => onChange(`${e.target.value}-${part}`)}
         >
-          {Array.from({ length: 100 }, (_, i) => 2000 + i).map((y) => (
+          {yearOptions.map((y) => (
             <option key={y} value={y}>
               {y}年
             </option>

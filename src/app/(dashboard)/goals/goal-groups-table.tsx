@@ -14,16 +14,18 @@ import {
   BUYU_TOTAL_PRODUCT,
   formatGoalValue as fmt,
   goalProgress,
+  groupGoals,
+  supportsTeamSplit,
+  sameTeamMetric,
+  goalMetricWeights,
+  pendingTeamMetricGoals,
   type Goal,
+  type GoalGroup,
   type GoalList,
 } from "@/modules/goals";
-import { groupGoals, type GoalGroup } from "@/modules/goals/presentation";
-import { supportsTeamSplit, sameTeamMetric } from "@/modules/goals/team-allocation";
 import { GoalMetricProgress } from "./goal-metric-progress";
 import { GoalCompositeProgress } from "./goal-composite-progress";
 import { GoalOperatorsSummary } from "./goal-operators-summary";
-import { goalMetricWeights } from "@/modules/goals/weights";
-import { pendingTeamMetricGoals } from "@/modules/goals/team-publication";
 import styles from "./goals.module.css";
 
 const statusLabel = { draft: "草稿", published: "已发布", closed: "已归档" };

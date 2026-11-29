@@ -1,14 +1,19 @@
 "use client";
 import { GoalDetailContent } from "./goal-detail-content";
 import { useGoalList } from "./use-goal-list";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Autocomplete } from "@base-ui/react/autocomplete";
 import { ChevronDown } from "lucide-react";
+import { toast } from "sonner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { businessDate } from "@/lib/business-date";
 import {
   formatGoalValue as fmt,
+  pendingTeamMetricGoals,
+  allocationBindingKey,
+  validateMetricWeights,
+  groupGoals,
   type Goal,
   type GoalDefinition,
   type GoalList,
@@ -24,9 +29,6 @@ import { GoalWeightsEditor } from "./goal-weights-editor";
 import { GoalSplitDialog } from "./goal-split-dialog";
 import { GoalPeriodPicker } from "./goal-period-picker";
 import { PersonalGoalDialog, GoalTypeSwitch } from "./personal-goal-dialog";
-import { pendingTeamMetricGoals } from "@/modules/goals/team-publication";
-import { allocationBindingKey, validateMetricWeights } from "@/modules/goals/rules";
-import { groupGoals } from "@/modules/goals/presentation";
 
 const statusLabel = { draft: "草稿", published: "已发布", closed: "已归档" };
 const actionLabel: Record<string, string> = {
@@ -126,12 +128,15 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
   const [splitSelection, setSplitSelection] = useState<Goal[] | null>(null);
   const [personalOpen, setPersonalOpen] = useState(false);
   const [personalEditing, setPersonalEditing] = useState<Goal[]>([]);
+  const [personalCopyFrom, setPersonalCopyFrom] = useState<Goal | null>(null);
+  const [urlReady, setUrlReady] = useState(false);
   const [publishChildren, setPublishChildren] = useState(true);
   // Keep the confirmation snapshot stable while background refresh updates the list.
   const [publicationChildren, setPublicationChildren] = useState<Goal[]>([]);
-  function openPersonal(goals: Goal[] = []) {
+  function openPersonal(goals: Goal[] = [], copyFrom: Goal | null = null) {
     setMode(null);
     setPersonalEditing(goals);
+    setPersonalCopyFrom(copyFrom);
     setPersonalOpen(true);
     setNotice("");
   }
@@ -153,6 +158,32 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
   const [action, setAction] = useState("publish"),
     [history, setHistory] = useState<GoalRevision[]>([]),
     [search, setSearch] = useState("");
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const p = params.get("period");
+    const proj = params.get("project");
+    const st = params.get("status");
+    const q = params.get("q");
+    if (p && /^\d{4}-(0[1-9]|1[0-2]|Q[1-4])$/.test(p)) setPeriod(p);
+    if (proj) setProject(proj);
+    if (st === "draft" || st === "published" || st === "closed") setStatus(st);
+    if (q) setSearch(q);
+    setUrlReady(true);
+  }, []);
+  useEffect(() => {
+    if (!urlReady) return;
+    const defaultPeriod = businessDate().slice(0, 7);
+    const url = new URL(window.location.href);
+    if (period !== defaultPeriod) url.searchParams.set("period", period);
+    else url.searchParams.delete("period");
+    if (project !== "全部项目") url.searchParams.set("project", project);
+    else url.searchParams.delete("project");
+    if (status !== "all") url.searchParams.set("status", status);
+    else url.searchParams.delete("status");
+    if (search.trim()) url.searchParams.set("q", search.trim());
+    else url.searchParams.delete("q");
+    window.history.replaceState(null, "", url.toString());
+  }, [period, project, search, status, urlReady]);
   const names = useMemo(() => new Map(data.users.map((u) => [u.id, u.name])), [data.users]);
   const departmentOptions = useMemo(() => {
     const uses = new Map<string, number>();
@@ -232,10 +263,10 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
       const json = await r.json();
       if (!r.ok) throw new Error(json.error);
       await reload();
-      setNotice(
+      const nextNotice =
         mode === "action" &&
-          (action === "publish-children" ||
-            (action === "publish" && publishChildren && publicationChildren.length > 0))
+        (action === "publish-children" ||
+          (action === "publish" && publishChildren && publicationChildren.length > 0))
           ? `已发布${publicationChildren.length}项个人目标${selected?.status === "draft" ? "及团队指标" : ""}。`
           : Array.isArray(json.items)
             ? groupSelection.length
@@ -243,11 +274,14 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
                 ? `已归档${json.items.length}项已发布指标；草稿保留。`
                 : `已统一调整${json.items.length}项指标；原有状态保留，新增指标为草稿。`
               : `已保存${json.items.length}项指标；新增指标为草稿，请核对后单独发布。`
-            : "",
-      );
+            : "";
+      setNotice(nextNotice);
+      toast.success(nextNotice || "目标已更新");
       setMode(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "保存失败");
+      const msg = e instanceof Error ? e.message : "保存失败";
+      setError(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
@@ -343,7 +377,7 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
   }
   function copyGoal(g: Goal) {
     if (g.team_parent_id || g.binding?.selection === "operators") {
-      openPersonal();
+      openPersonal([], g);
       return;
     }
     open("edit");
@@ -452,7 +486,7 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
       .map(([key, label]) => {
         const display = (v: unknown) =>
           key === "binding" && v && typeof v === "object" && "source" in v
-            ? `${v.source === "douyin" ? "抖音主播明细" : "捕鱼投流日志"} · ${"selection" in v && v.selection === "all" ? "整个产品" : "指定账号"}`
+            ? `${v.source === "douyin" ? "抖音主播明细" : "捕鱼投流日志"} · ${"selection" in v && v.selection === "all" ? "整个产品" : "selection" in v && v.selection === "operators" ? "按运营人员" : "指定账号"}`
             : key === "owner_ids" && Array.isArray(v)
               ? v.map((id) => names.get(String(id)) ?? "已绑定员工").join("、")
               : key === "dept_id"
@@ -660,7 +694,9 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
           onSaved={async (count) => {
             await reload();
             setSplitSelection(null);
-            setNotice(`已为${count}位运营创建个人目标草稿，展开团队即可查看。`);
+            const msg = `已为${count}位运营创建个人目标草稿，展开团队即可查看。`;
+            setNotice(msg);
+            toast.success(msg);
           }}
         />
       )}
@@ -670,19 +706,25 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
           departments={departmentOptions}
           initialPeriod={period}
           existing={personalEditing}
-          onClose={() => setPersonalOpen(false)}
+          copyFrom={personalCopyFrom}
+          onClose={() => {
+            setPersonalOpen(false);
+            setPersonalCopyFrom(null);
+          }}
           onTeam={() => {
             setPersonalOpen(false);
+            setPersonalCopyFrom(null);
             open("edit");
           }}
           onSaved={async () => {
             await reload();
             setPersonalOpen(false);
-            setNotice(
-              personalEditing.length
-                ? "已调整个人目标值，原有发布状态保留。"
-                : "已提交个人目标，负责人可在团队指标下调整并发布。",
-            );
+            setPersonalCopyFrom(null);
+            const msg = personalEditing.length
+              ? "已调整个人目标值，原有发布状态保留。"
+              : "已提交个人目标，负责人可在团队指标下调整并发布。";
+            setNotice(msg);
+            toast.success(msg);
           }}
         />
       )}

@@ -91,12 +91,15 @@ export async function goalActor(): Promise<GoalAccess> {
     delegatedIds: permission.delegatedUserIds ?? null,
   };
   requireGoalPoint(actor);
-  const [person] = await db
-    .select({ name: dingtalk_user.name })
-    .from(dingtalk_user)
-    .where(eq(dingtalk_user.user_id, userId));
+  const [[person], managedDeptIds] = await Promise.all([
+    db
+      .select({ name: dingtalk_user.name })
+      .from(dingtalk_user)
+      .where(eq(dingtalk_user.user_id, userId)),
+    actor.scope === "team" ? getManagedDeptIds(userId) : Promise.resolve([]),
+  ]);
   actor.name = person?.name ?? "员工";
-  if (actor.scope === "team") actor.deptIds = await getManagedDeptIds(userId);
+  if (actor.scope === "team") actor.deptIds = managedDeptIds;
   return actor;
 }
 function hasAny(
@@ -209,26 +212,29 @@ export async function listGoals(
   const sharedTeamOwners = [
     ...new Set(resolved.filter((g) => g.read_only).flatMap((g) => g.owner_ids)),
   ];
-  const personnel = await db
-    .select({
-      id: dingtalk_user.user_id,
-      name: dingtalk_user.name,
-      deptIds: dingtalk_user.dept_ids,
-    })
-    .from(dingtalk_user)
-    .where(
-      and(
-        eq(dingtalk_user.active, true),
-        or(
-          userScopeSql(actor),
-          sharedTeamOwners.length ? inArray(dingtalk_user.user_id, sharedTeamOwners) : sql`false`,
+  const [personnel, aliases] = await Promise.all([
+    db
+      .select({
+        id: dingtalk_user.user_id,
+        name: dingtalk_user.name,
+        deptIds: dingtalk_user.dept_ids,
+      })
+      .from(dingtalk_user)
+      .where(
+        and(
+          eq(dingtalk_user.active, true),
+          or(
+            userScopeSql(actor),
+            sharedTeamOwners.length ? inArray(dingtalk_user.user_id, sharedTeamOwners) : sql`false`,
+          ),
+          home
+            ? inArray(dingtalk_user.user_id, [...new Set(items.flatMap((g) => g.owner_ids))])
+            : undefined,
         ),
-        home
-          ? inArray(dingtalk_user.user_id, [...new Set(items.flatMap((g) => g.owner_ids))])
-          : undefined,
-      ),
-    )
-    .orderBy(asc(dingtalk_user.name));
+      )
+      .orderBy(asc(dingtalk_user.name)),
+    getDeptAliasMap(),
+  ]);
   // Team owner names identify the shared goal; their other departments are not part of this grant.
   const users = personnel.map((u) => ({
     ...u,
@@ -270,7 +276,6 @@ export async function listGoals(
             : sql`false`,
     )
     .orderBy(asc(dingtalk_dept.name));
-  const aliases = await getDeptAliasMap();
   return {
     items: resolved,
     access,

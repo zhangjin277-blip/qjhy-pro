@@ -9,8 +9,8 @@ import {
   BUYU_SOURCE_PRODUCTS,
   type Goal,
   type GoalList,
+  type PersonalTeamOption,
 } from "@/modules/goals";
-import type { PersonalTeamOption } from "@/modules/goals/types";
 import { GoalPeriodPicker } from "./goal-period-picker";
 import { bindingForProject } from "./metric-picker";
 import { useSourceOptions } from "./use-source-options";
@@ -42,6 +42,7 @@ export function PersonalGoalDialog({
   departments,
   initialPeriod,
   existing = [],
+  copyFrom = null,
   onClose,
   onTeam,
   onSaved,
@@ -50,28 +51,30 @@ export function PersonalGoalDialog({
   departments: GoalList["departments"];
   initialPeriod: string;
   existing?: Goal[];
+  copyFrom?: Goal | null;
   onClose: () => void;
   onTeam: () => void;
   onSaved: () => Promise<void>;
 }) {
   const first = existing[0];
   const editing = !!first;
+  const seed = first ?? copyFrom;
   const canAssignOthers = !!data.access.canManageTeam;
   const ownDepartmentIds = data.users.find((u) => u.id === data.access.userId)?.deptIds ?? [];
   const departmentOptions = canAssignOthers
     ? departments
     : departments.filter((d) => ownDepartmentIds.includes(d.id));
   const [period, setPeriod] = useState(first?.period ?? initialPeriod);
-  const [project, setProject] = useState(first?.project ?? "");
+  const [project, setProject] = useState(seed?.project ?? "");
   const [buyuProduct, setBuyuProduct] = useState(
-    first?.binding?.source === "buyu"
-      ? first.binding.product
+    seed?.binding?.source === "buyu"
+      ? seed.binding.product
       : (SOURCE_PRODUCTS.buyu[0]?.id ?? BUYU_TOTAL_PRODUCT),
   );
   const [departmentId, setDepartmentId] = useState(
-    first?.dept_id ?? (!canAssignOthers ? departmentOptions[0]?.id : "") ?? "",
+    seed?.dept_id ?? (!canAssignOthers ? departmentOptions[0]?.id : "") ?? "",
   );
-  const [ownerId, setOwnerId] = useState(first?.owner_ids[0] ?? data.access.userId ?? "");
+  const [ownerId, setOwnerId] = useState(seed?.owner_ids[0] ?? data.access.userId ?? "");
   const [teamId, setTeamId] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -162,10 +165,7 @@ export function PersonalGoalDialog({
     (existingFor(metric)?.target == null ? "" : String(existingFor(metric)?.target));
   const accountMetric = (metric: PersonalTeamOption["metrics"][number]) =>
     team?.source === "buyu" && metric.metric === "消耗" && metric.kind === "sum";
-  const accountValueOf = (
-    metric: PersonalTeamOption["metrics"][number],
-    accountId: string,
-  ) => {
+  const accountValueOf = (metric: PersonalTeamOption["metrics"][number], accountId: string) => {
     const fieldKey = `${key}:${team?.id}:${metric.id}:${accountId}`;
     const current = values[fieldKey];
     if (current !== undefined) return current;
@@ -176,7 +176,10 @@ export function PersonalGoalDialog({
     return inherited === undefined ? "" : String(inherited);
   };
   const accountSum = (metric: PersonalTeamOption["metrics"][number]) =>
-    team?.accounts.reduce((sum, account) => sum + (Number(accountValueOf(metric, account.id)) || 0), 0) ?? 0;
+    team?.accounts.reduce(
+      (sum, account) => sum + (Number(accountValueOf(metric, account.id)) || 0),
+      0,
+    ) ?? 0;
   const locked = team?.metrics.some(
     (g) =>
       existingFor(g) &&
@@ -193,16 +196,14 @@ export function PersonalGoalDialog({
           team.accounts.map((account) => [account.id, Number(accountValueOf(metric, account.id))]),
         );
         if (
-          team.accounts.some(
-            (account) => {
-              const target = accountTargets[account.id];
-              return (
-                accountValueOf(metric, account.id).trim() === "" ||
-                !Number.isFinite(target) ||
-                (target ?? -1) < 0
-              );
-            },
-          )
+          team.accounts.some((account) => {
+            const target = accountTargets[account.id];
+            return (
+              accountValueOf(metric, account.id).trim() === "" ||
+              !Number.isFinite(target) ||
+              (target ?? -1) < 0
+            );
+          })
         )
           return setError(`请为${metric.metric}的每个关联账号填写目标值，暂不承担可填0`);
         if (accountSum(metric) > metric.available + 1e-8)
@@ -432,9 +433,12 @@ export function PersonalGoalDialog({
                 <div key={metric.id} className={styles.form}>
                   {accountMetric(metric) ? (
                     <div className={`${styles.metricNote} ${styles.full}`}>
-                      <strong>{metric.metric} · 按账号分别填写目标（{metric.unit}）</strong>
+                      <strong>
+                        {metric.metric} · 按账号分别填写目标（{metric.unit}）
+                      </strong>
                       <span className={styles.muted}>
-                        当前合计 {fmt(accountSum(metric), metric.unit)} · 扣除其他运营后可分配 {fmt(metric.available, metric.unit)}
+                        当前合计 {fmt(accountSum(metric), metric.unit)} · 扣除其他运营后可分配{" "}
+                        {fmt(metric.available, metric.unit)}
                       </span>
                       <div className={styles.form}>
                         {team.accounts.map((account) => (
@@ -458,7 +462,8 @@ export function PersonalGoalDialog({
                         ))}
                       </div>
                       <span className={styles.muted}>
-                        团队目标 {fmt(metric.target, metric.unit)} · 继承权重 {Number(metric.weight.toFixed(2))}%
+                        团队目标 {fmt(metric.target, metric.unit)} · 继承权重{" "}
+                        {Number(metric.weight.toFixed(2))}%
                       </span>
                     </div>
                   ) : (
@@ -479,7 +484,8 @@ export function PersonalGoalDialog({
                         }
                       />
                       <span className={styles.muted}>
-                        团队目标 {fmt(metric.target, metric.unit)} · 继承权重 {Number(metric.weight.toFixed(2))}%<br />
+                        团队目标 {fmt(metric.target, metric.unit)} · 继承权重{" "}
+                        {Number(metric.weight.toFixed(2))}%<br />
                         扣除其他运营后可分配 {fmt(metric.available, metric.unit)}
                       </span>
                     </label>

@@ -41,7 +41,7 @@ export function useGoalList(initial: GoalList, period: string) {
         void reload(controller.signal).catch(() => {
           /* Error is shown beside the list; keep existing data. */
         });
-    }, 60000);
+    }, 300000);
     return () => {
       controller.abort();
       clearInterval(timer);
