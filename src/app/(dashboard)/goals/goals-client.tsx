@@ -105,10 +105,30 @@ function empty(period: string): GoalDefinition {
     team_parent_id: null,
   };
 }
-export function GoalsClient({ initial }: { initial: GoalList }) {
-  const [period, setPeriod] = useState(businessDate().slice(0, 7)),
-    [project, setProject] = useState("全部项目"),
-    [status, setStatus] = useState("all");
+export function GoalsClient({
+  initial,
+  initialFilters,
+}: {
+  initial: GoalList;
+  initialFilters?: {
+    period?: string;
+    project?: string;
+    status?: string;
+  };
+}) {
+  const initialPeriod =
+    initialFilters?.period && /^\d{4}-(0[1-9]|1[0-2]|Q[1-4])$/.test(initialFilters.period)
+      ? initialFilters.period
+      : businessDate().slice(0, 7);
+  const initialStatus =
+    initialFilters?.status === "draft" ||
+    initialFilters?.status === "published" ||
+    initialFilters?.status === "closed"
+      ? initialFilters.status
+      : "all";
+  const [period, setPeriod] = useState(initialPeriod),
+    [project, setProject] = useState(initialFilters?.project || "全部项目"),
+    [status, setStatus] = useState(initialStatus);
   const { data, reload, loading: periodLoading, error: listError } = useGoalList(initial, period);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
@@ -129,7 +149,6 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
   const [personalOpen, setPersonalOpen] = useState(false);
   const [personalEditing, setPersonalEditing] = useState<Goal[]>([]);
   const [personalCopyFrom, setPersonalCopyFrom] = useState<Goal | null>(null);
-  const [urlReady, setUrlReady] = useState(false);
   const [publishChildren, setPublishChildren] = useState(true);
   // Keep the confirmation snapshot stable while background refresh updates the list.
   const [publicationChildren, setPublicationChildren] = useState<Goal[]>([]);
@@ -159,19 +178,6 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
     [history, setHistory] = useState<GoalRevision[]>([]),
     [search, setSearch] = useState("");
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const p = params.get("period");
-    const proj = params.get("project");
-    const st = params.get("status");
-    const q = params.get("q");
-    if (p && /^\d{4}-(0[1-9]|1[0-2]|Q[1-4])$/.test(p)) setPeriod(p);
-    if (proj) setProject(proj);
-    if (st === "draft" || st === "published" || st === "closed") setStatus(st);
-    if (q) setSearch(q);
-    setUrlReady(true);
-  }, []);
-  useEffect(() => {
-    if (!urlReady) return;
     const defaultPeriod = businessDate().slice(0, 7);
     const url = new URL(window.location.href);
     if (period !== defaultPeriod) url.searchParams.set("period", period);
@@ -180,10 +186,8 @@ export function GoalsClient({ initial }: { initial: GoalList }) {
     else url.searchParams.delete("project");
     if (status !== "all") url.searchParams.set("status", status);
     else url.searchParams.delete("status");
-    if (search.trim()) url.searchParams.set("q", search.trim());
-    else url.searchParams.delete("q");
     window.history.replaceState(null, "", url.toString());
-  }, [period, project, search, status, urlReady]);
+  }, [period, project, status]);
   const names = useMemo(() => new Map(data.users.map((u) => [u.id, u.name])), [data.users]);
   const departmentOptions = useMemo(() => {
     const uses = new Map<string, number>();

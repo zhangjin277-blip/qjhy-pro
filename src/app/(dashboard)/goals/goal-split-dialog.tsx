@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Users } from "lucide-react";
+import { toast } from "sonner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { formatGoalValue as fmt, type Goal, type GoalList } from "@/modules/goals";
 import {
@@ -228,7 +229,9 @@ export function GoalSplitDialog({
       if (!response.ok) throw new Error(json.error || "拆分失败");
       await onSaved(selected.length);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "拆分失败");
+      const msg = e instanceof Error ? e.message : "拆分失败";
+      setError(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }

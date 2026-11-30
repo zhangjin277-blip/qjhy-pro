@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
   formatGoalValue as fmt,
@@ -180,14 +181,24 @@ export function PersonalGoalDialog({
       (sum, account) => sum + (Number(accountValueOf(metric, account.id)) || 0),
       0,
     ) ?? 0;
-  const locked = team?.metrics.some(
-    (g) =>
-      existingFor(g) &&
-      (existingFor(g)?.status === "draft" ? !data.access.fill : !data.access.publish),
-  );
+  const copying = !editing && !!copyFrom;
+  const copyConflict = copying && Boolean(team?.metrics.some((g) => g.existing));
+  const locked =
+    !copying &&
+    team?.metrics.some(
+      (g) =>
+        existingFor(g) &&
+        (existingFor(g)?.status === "draft" ? !data.access.fill : !data.access.publish),
+    );
   async function submit() {
     setError("");
     if (!team) return setError("请选择要关联的团队目标");
+    if (copyConflict) {
+      const msg = "当前周期与运营人员下已存在个人目标，请先切换目标周期或运营人员后再复制";
+      setError(msg);
+      toast.error(msg);
+      return;
+    }
     if (legacyConflict || legacyUnmatched) return setError("请核对原个人目标与团队指标的关联");
     if (locked) return setError("已发布的个人目标需要负责人或具有发布权限的管理人员调整");
     for (const metric of team.metrics) {
@@ -243,20 +254,24 @@ export function PersonalGoalDialog({
             return {
               goal: { id: g.id, version: g.version },
               target: accountMetric(g) ? accountSum(g) : Number(valueOf(g)),
-              edit: existing ? { id: existing.id, version: existing.version } : null,
+              edit: !copying && existing ? { id: existing.id, version: existing.version } : null,
               ...(accountTargets ? { account_targets: accountTargets } : {}),
             };
           }),
           reason: editing
             ? "调整个人目标值，沿用团队指标与权重"
-            : "提交个人目标，沿用团队指标与权重",
+            : copying
+              ? "复制个人目标，沿用团队指标与权重"
+              : "提交个人目标，沿用团队指标与权重",
         }),
       });
       const json = await response.json();
       if (!response.ok) throw new Error(json.error || "个人目标提交失败");
       await onSaved();
     } catch (error: unknown) {
-      setError(error instanceof Error ? error.message : "个人目标提交失败");
+      const msg = error instanceof Error ? error.message : "个人目标提交失败";
+      setError(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
