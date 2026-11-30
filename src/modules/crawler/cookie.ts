@@ -24,6 +24,35 @@ export interface CookieRecord {
   captured_at: Date;
 }
 
+/**
+ * 百应 sid_guard 会把到期时间编码在值里（通常是 URL 编码后的 Unix 秒数）。
+ * 其他平台的网络请求 Cookie 不携带可靠的 Expires 元数据，不要用估算日期冒充真实到期日。
+ */
+function deriveExpiresAt(basecamp: Basecamp, cookies: Record<string, string>): Date | null {
+  if (basecamp !== "cs") return null;
+  const raw = cookies.sid_guard;
+  if (!raw) return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw.replace(/\+/g, " "));
+  } catch {
+    // 保留原值继续尝试匹配，避免异常 Cookie 阻断续期保存。
+  }
+  const unix = decoded.match(/(?:^|\|)(\d{10})(?:\||$)/)?.[1];
+  if (unix) {
+    const date = new Date(Number(unix) * 1000);
+    if (!Number.isNaN(date.getTime())) return date;
+  }
+  const dateText = decoded.match(
+    /[A-Z][a-z]{2},\s+\d{2}-[A-Z][a-z]{2}-\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT/i,
+  )?.[0];
+  if (dateText) {
+    const date = new Date(dateText);
+    if (!Number.isNaN(date.getTime())) return date;
+  }
+  return null;
+}
+
 /** 取当前 base 的 active cookies；无则抛错 */
 export async function getActiveCookies(basecamp: Basecamp): Promise<Record<string, string>> {
   const [row] = await db
@@ -76,6 +105,7 @@ export async function saveCookies(
   basecamp: Basecamp,
   cookies: Record<string, string>,
 ): Promise<void> {
+  const expiresAt = deriveExpiresAt(basecamp, cookies);
   await db
     .insert(crawler_cookie_session)
     .values({
@@ -83,6 +113,7 @@ export async function saveCookies(
       cookies,
       status: "active",
       captured_at: new Date(),
+      expires_at: expiresAt,
       last_check_at: new Date(),
       updated_at: new Date(),
     })
@@ -92,6 +123,7 @@ export async function saveCookies(
         cookies,
         status: "active",
         captured_at: new Date(),
+        expires_at: expiresAt,
         last_check_at: new Date(),
         updated_at: new Date(),
       },

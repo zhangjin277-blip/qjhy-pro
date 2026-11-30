@@ -14,5 +14,14 @@ export async function GET(): Promise<NextResponse> {
       last_check_at: crawler_cookie_session.last_check_at,
     })
     .from(crawler_cookie_session);
-  return NextResponse.json({ cookies: rows });
+  const now = Date.now();
+  return NextResponse.json({
+    cookies: rows.map((row) => ({
+      ...row,
+      status:
+        row.status === "active" && row.expires_at && row.expires_at.getTime() < now
+          ? "expired"
+          : row.status,
+    })),
+  });
 }

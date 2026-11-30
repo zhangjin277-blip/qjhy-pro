@@ -332,7 +332,9 @@ export function MatrixPanel(): React.JSX.Element {
                     {COOKIE_NAME[cookie.basecamp] ?? cookie.basecamp}
                     <span>
                       {cookie.status === "active" ? "有效" : "已过期"}
-                      {cookie.expiresAt ? ` · ${cookie.expiresAt.slice(5, 10)} 到期` : ""}
+                      {cookie.expiresAt
+                        ? ` · ${cookie.expiresAt.slice(5, 10)} 到期`
+                        : " · 未提供到期时间"}
                     </span>
                   </span>
                 ))}

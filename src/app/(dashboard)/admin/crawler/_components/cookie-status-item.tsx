@@ -57,7 +57,7 @@ export function CookieStatusItem({ item }: { item: CookieRow }): React.JSX.Eleme
         {formatCredentialTime(item.last_check_at)}
         {item.expires_at
           ? ` · 参考到期 ${new Date(item.expires_at).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}`
-          : ""}
+          : " · 平台未提供到期时间"}
       </p>
       {guide ? (
         <>

@@ -184,9 +184,14 @@ export async function GET(): Promise<NextResponse> {
     expires_at: string | null;
     last_check_at: string | null;
   }[];
+  const now = Date.now();
   const cookies: CookieHealth[] = cookieRows.map((c) => ({
     basecamp: c.basecamp,
-    status: c.status,
+    // active 但参考到期时间已过时，前端不能继续显示绿色“有效”。
+    status:
+      c.status === "active" && c.expires_at && new Date(c.expires_at).getTime() < now
+        ? "expired"
+        : c.status,
     expiresAt: c.expires_at,
     lastCheckAt: c.last_check_at,
   }));
