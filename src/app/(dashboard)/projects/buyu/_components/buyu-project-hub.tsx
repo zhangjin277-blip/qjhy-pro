@@ -36,7 +36,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils/cn";
-import { triggerBuyuDailyPlacementImport } from "../actions";
+import { toast } from "sonner";
+import { getBuyuDailyPlacementImportStatus, triggerBuyuDailyPlacementImport } from "../actions";
 import { useProjectSharedState } from "@/hooks/use-project-shared-state";
 import { AnchorMiniList } from "../../../live-accounts/_components/anchor-mini-list";
 import { PlatformBadge } from "../../../live-accounts/_components/platform-badge";
@@ -70,12 +71,6 @@ interface AnchorRow {
   sessionCount: number;
   durationSeconds: number;
   scheduleSlots: { start: string; end: string }[];
-}
-interface AnchorDailyRow {
-  product: string;
-  date: string;
-  active: number;
-  durationHours: number;
 }
 interface OperatorRow {
   userId: string | null;
@@ -247,15 +242,193 @@ export function BuyuProjectHub({
     }));
   }, [anchors, anchorAccounts, management, operators]);
   const [loading, setLoading] = useState(true);
+  const [anchorsLoading, setAnchorsLoading] = useState(false);
+  const [anchorsLoadedKey, setAnchorsLoadedKey] = useState<string | null>(null);
+  const [loadedDailyKey, setLoadedDailyKey] = useState<string | null>(null);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const lastHandledRefreshRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
+  // 手动拉取日报状态提升到父组件，切换 Tab 时不会中断轮询与完成后的自动刷新
+  const [manualPulling, setManualPulling] = useState(false);
+  const [manualPullProgress, setManualPullProgress] = useState<number>(0);
+  const [manualPullTone, setManualPullTone] = useState<"info" | "success" | "error">("info");
+  const [manualPullMessage, setManualPullMessage] = useState<string | null>(null);
+  const pullNextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pullDeadlineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pullRunIdRef = useRef(0);
+
+  const clearPullTimers = () => {
+    if (pullNextTimerRef.current) {
+      clearTimeout(pullNextTimerRef.current);
+      pullNextTimerRef.current = null;
+    }
+    if (pullDeadlineTimerRef.current) {
+      clearTimeout(pullDeadlineTimerRef.current);
+      pullDeadlineTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
+    return () => {
+      pullRunIdRef.current += 1;
+      clearPullTimers();
+    };
+  }, []);
+
+  const handleManualPull = async () => {
+    const runId = ++pullRunIdRef.current;
+    clearPullTimers();
+    setManualPulling(true);
+    setManualPullTone("info");
+    setManualPullProgress(15);
+    setManualPullMessage("正在提交拉取任务...");
+
+    const finishRun = () => {
+      if (pullRunIdRef.current === runId) {
+        pullRunIdRef.current += 1;
+      }
+      clearPullTimers();
+    };
+
+    try {
+      const result = await triggerBuyuDailyPlacementImport();
+      if (pullRunIdRef.current !== runId) return;
+      if (!result.ok || !result.jobId) {
+        finishRun();
+        const errMsg = result.error ?? "未能确认拉取任务提交，请稍后重试";
+        setManualPullTone("error");
+        setManualPullProgress(100);
+        setManualPullMessage(errMsg);
+        setManualPulling(false);
+        toast.error(errMsg);
+        return;
+      }
+
+      const jobId = result.jobId;
+      setManualPullProgress(35);
+      setManualPullMessage("任务已入队，等待后台 Worker 执行...");
+
+      // 整轮独立的 90 秒硬截止，到期立即作废所有在途响应并恢复按钮
+      pullDeadlineTimerRef.current = setTimeout(() => {
+        if (pullRunIdRef.current !== runId) return;
+        finishRun();
+        setManualPullTone("info");
+        setManualPullProgress(90);
+        setManualPullMessage("任务仍在后台执行，可稍后刷新查看最新结果");
+        setManualPulling(false);
+        setRefreshNonce((value) => value + 1);
+      }, 90_000);
+
+      let consecutiveErrors = 0;
+      const pollOnce = async () => {
+        if (pullRunIdRef.current !== runId) return;
+        try {
+          const status = await getBuyuDailyPlacementImportStatus(jobId);
+          if (pullRunIdRef.current !== runId) return;
+          if (!status.ok) {
+            consecutiveErrors++;
+            if (consecutiveErrors >= 3) {
+              finishRun();
+              const errMsg = status.error ?? "拉取状态查询失败，请稍后刷新查看";
+              setManualPullTone("error");
+              setManualPullProgress(100);
+              setManualPullMessage(errMsg);
+              setManualPulling(false);
+              toast.error(errMsg);
+              return;
+            }
+          } else {
+            consecutiveErrors = 0;
+            if (status.state === "completed") {
+              finishRun();
+              setManualPullTone("success");
+              setManualPullProgress(100);
+              setManualPullMessage(status.detail ? `拉取完成：${status.detail}` : "拉取完成");
+              setManualPulling(false);
+              setRefreshNonce((value) => value + 1);
+              toast.success("捕鱼日报拉取成功");
+              return;
+            }
+            if (status.state === "failed" || status.state === "cancelled") {
+              finishRun();
+              const failMsg = status.detail
+                ? `拉取失败：${status.detail}`
+                : "后台拉取任务执行失败，请稍后重试";
+              setManualPullTone("error");
+              setManualPullProgress(100);
+              setManualPullMessage(failMsg);
+              setManualPulling(false);
+              toast.error(failMsg);
+              return;
+            }
+            if (status.state === "created" || status.state === "retry") {
+              setManualPullProgress(35);
+              setManualPullMessage("任务已入队，等待后台 Worker 接单...");
+            } else if (status.state === "active") {
+              setManualPullProgress(72);
+              setManualPullMessage("正在从钉钉群下载并解析捕鱼日报...");
+            }
+          }
+        } catch (err) {
+          if (pullRunIdRef.current !== runId) return;
+          consecutiveErrors++;
+          if (consecutiveErrors >= 3) {
+            finishRun();
+            const errMsg = err instanceof Error ? err.message : "状态查询异常，请稍后重试";
+            setManualPullTone("error");
+            setManualPullProgress(100);
+            setManualPullMessage(errMsg);
+            setManualPulling(false);
+            toast.error(errMsg);
+            return;
+          }
+        }
+        // 串行调度下一次轮询，避免慢请求重叠
+        if (pullRunIdRef.current === runId) {
+          pullNextTimerRef.current = setTimeout(() => {
+            void pollOnce();
+          }, 2500);
+        }
+      };
+
+      void pollOnce();
+    } catch (err) {
+      if (pullRunIdRef.current !== runId) return;
+      finishRun();
+      const errMsg = err instanceof Error ? err.message : "提交拉取失败";
+      setManualPullTone("error");
+      setManualPullProgress(100);
+      setManualPullMessage(errMsg);
+      setManualPulling(false);
+      toast.error(errMsg);
+    }
+  };
+
+  // 项目总览首屏只拉当前所选区间；切到投流日志 Tab 时再补拉当年数据以支持历史月份直接展开
+  const yearStart = `${range.to.slice(0, 4)}-01-01`;
+  const effectivePlacementFrom =
+    view === "daily" && yearStart < range.from ? yearStart : range.from;
+
+  useEffect(() => {
+    const requestKey = `${range.from}|${range.to}|${effectivePlacementFrom}|${refreshNonce}`;
+    // 若已加载包含当年的更宽区间（且日期与刷新次数未变），切回项目总览时无需重复请求
+    if (
+      loadedDailyKey === requestKey ||
+      (view !== "daily" &&
+        loadedDailyKey ===
+          `${range.from}|${range.to}|${yearStart < range.from ? yearStart : range.from}|${refreshNonce}`)
+    ) {
+      return;
+    }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    const placementFrom = `${range.to.slice(0, 4)}-01-01`;
+    const isManualRefresh = refreshNonce !== lastHandledRefreshRef.current;
+    lastHandledRefreshRef.current = refreshNonce;
+    const refreshParam = isManualRefresh ? "&refresh=1" : "";
     fetch(
-      `/api/projects/buyu/overview?date_from=${range.from}&date_to=${range.to}&placement_from=${placementFrom}`,
+      `/api/projects/buyu/overview?date_from=${range.from}&date_to=${range.to}&placement_from=${effectivePlacementFrom}&sections=daily${refreshParam}`,
       {
         signal: controller.signal,
         cache: "no-store",
@@ -267,27 +440,69 @@ export function BuyuProjectHub({
         return response.json() as Promise<{
           daily: DailyRow[];
           accountOptions: PlacementAccountOption[];
+        }>;
+      })
+      .then((body) => {
+        if (controller.signal.aborted) return;
+        setDaily(body.daily ?? []);
+        setPlacementAccounts(body.accountOptions ?? []);
+        setLoadedDailyKey(requestKey);
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        setError(reason instanceof Error ? reason.message : "数据加载失败");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [effectivePlacementFrom, loadedDailyKey, range.from, range.to, refreshNonce, view, yearStart]);
+
+  useEffect(() => {
+    if (view !== "anchors") return;
+    const key = `${range.from}|${range.to}|${refreshNonce}`;
+    if (anchorsLoadedKey === key) return;
+    const controller = new AbortController();
+    setAnchorsLoading(true);
+    fetch(
+      `/api/projects/buyu/overview?date_from=${range.from}&date_to=${range.to}&placement_from=${range.from}&sections=anchors`,
+      {
+        signal: controller.signal,
+        cache: "no-store",
+      },
+    )
+      .then(async (response) => {
+        if (!response.ok)
+          throw new Error((await response.json().catch(() => null))?.error ?? "主播数据加载失败");
+        return response.json() as Promise<{
           anchors: AnchorRow[];
-          anchorDaily: AnchorDailyRow[];
           operators: OperatorRow[];
-          accounts: AccountRow[];
           anchorAccounts: AnchorAccountRow[];
         }>;
       })
       .then((body) => {
-        setDaily(body.daily ?? []);
-        setPlacementAccounts(body.accountOptions ?? []);
+        if (controller.signal.aborted) return;
         setAnchors(body.anchors ?? []);
         setOperators(body.operators ?? []);
         setAnchorAccounts(body.anchorAccounts ?? []);
+        setAnchorsLoadedKey(key);
       })
       .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
         if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setError(reason instanceof Error ? reason.message : "数据加载失败");
+        setError(reason instanceof Error ? reason.message : "主播数据加载失败");
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!controller.signal.aborted) setAnchorsLoading(false);
+      });
     return () => controller.abort();
-  }, [range.from, range.to]);
+  }, [anchorsLoadedKey, range.from, range.to, refreshNonce, view]);
+
+  const rangeDaily = useMemo(
+    () => daily.filter((row) => row.date >= range.from && row.date <= range.to),
+    [daily, range.from, range.to],
+  );
 
   return (
     <div className="min-w-0 space-y-4 px-1 py-1 md:px-1.5 md:py-1.5">
@@ -347,12 +562,12 @@ export function BuyuProjectHub({
         </div>
       )}
       {view === "overview" && (
-        <Overview daily={daily} loading={loading} dateFrom={range.from} dateTo={range.to} />
+        <Overview daily={rangeDaily} loading={loading} dateFrom={range.from} dateTo={range.to} />
       )}
       {view === "anchors" && (
         <AnchorView
           anchorRows={anchors}
-          daily={daily}
+          daily={rangeDaily}
           operators={operators}
           anchorAccounts={anchorAccounts}
           managementOperators={management.value.operators}
@@ -364,7 +579,7 @@ export function BuyuProjectHub({
           managementSaving={management.saving}
           managementError={management.error}
           placementAccounts={placementAccounts}
-          loading={loading}
+          loading={loading || anchorsLoading}
         />
       )}
       {view === "daily" && (
@@ -375,6 +590,11 @@ export function BuyuProjectHub({
           dateFrom={range.from}
           dateTo={range.to}
           canManualPlacementPull={canManualPlacementPull}
+          manualPulling={manualPulling}
+          manualPullProgress={manualPullProgress}
+          manualPullTone={manualPullTone}
+          manualPullMessage={manualPullMessage}
+          onManualPull={() => void handleManualPull()}
         />
       )}
     </div>
@@ -1925,6 +2145,11 @@ function DailyView({
   dateFrom,
   dateTo,
   canManualPlacementPull,
+  manualPulling,
+  manualPullProgress,
+  manualPullTone,
+  manualPullMessage,
+  onManualPull,
 }: {
   rows: DailyRow[];
   accountOptions: PlacementAccountOption[];
@@ -1932,6 +2157,11 @@ function DailyView({
   dateFrom: string;
   dateTo: string;
   canManualPlacementPull: boolean;
+  manualPulling: boolean;
+  manualPullProgress: number;
+  manualPullTone: "info" | "success" | "error";
+  manualPullMessage: string | null;
+  onManualPull: () => void;
 }): React.JSX.Element {
   const MONTH_PAGE_SIZE = 31;
   const [productFilter, setProductFilter] = useState("3D");
@@ -1940,8 +2170,6 @@ function DailyView({
   const [monthExpansionOverrides, setMonthExpansionOverrides] = useState<Record<string, boolean>>(
     {},
   );
-  const [manualPulling, setManualPulling] = useState(false);
-  const [manualPullMessage, setManualPullMessage] = useState<string | null>(null);
   const defaultAccountInitialized = useRef(false);
   const productOptions = useMemo(
     () =>
@@ -2175,17 +2403,7 @@ function DailyView({
                 variant="outline"
                 disabled={manualPulling}
                 title="手动读取捕鱼直播间日报推送群中最新的日报附件"
-                onClick={async () => {
-                  setManualPulling(true);
-                  setManualPullMessage(null);
-                  const result = await triggerBuyuDailyPlacementImport();
-                  if (result.ok) {
-                    setManualPullMessage("已提交拉取，稍后刷新页面查看结果");
-                  } else {
-                    setManualPullMessage(result.error ?? "提交拉取失败");
-                  }
-                  setManualPulling(false);
-                }}
+                onClick={onManualPull}
               >
                 <RefreshCw className={cn("size-3.5", manualPulling && "animate-spin")} />
                 {manualPulling ? "拉取中..." : "手动拉取日报"}
@@ -2220,7 +2438,39 @@ function DailyView({
           </div>
         </div>
         {manualPullMessage && (
-          <div className="mt-1 text-xs text-slate-500">{manualPullMessage}</div>
+          <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span
+                className={cn(
+                  "font-medium",
+                  manualPullTone === "success"
+                    ? "text-emerald-700"
+                    : manualPullTone === "error"
+                      ? "text-red-600"
+                      : "text-slate-700",
+                )}
+              >
+                {manualPullMessage}
+              </span>
+              <span className="shrink-0 tabular-nums text-[11px] text-slate-500">
+                {manualPullProgress}%
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className={cn(
+                  "h-full rounded-full transition-all duration-300",
+                  manualPullTone === "success"
+                    ? "bg-emerald-500"
+                    : manualPullTone === "error"
+                      ? "bg-red-500"
+                      : "bg-blue-600",
+                  manualPulling && "animate-pulse",
+                )}
+                style={{ width: `${manualPullProgress}%` }}
+              />
+            </div>
+          </div>
         )}
       </div>
       <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">

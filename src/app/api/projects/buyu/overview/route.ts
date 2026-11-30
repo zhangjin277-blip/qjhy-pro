@@ -1,4 +1,10 @@
 import { BUYU_REPORT_COLUMNS } from "@/modules/buyu";
+import {
+  beginBuyuOverviewCacheWrite,
+  commitBuyuOverviewCacheWrite,
+  finishBuyuOverviewCacheWrite,
+  getBuyuOverviewCache,
+} from "@/modules/buyu/overview-cache";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "drizzle-orm";
 import { db } from "@/db/client";
@@ -13,6 +19,52 @@ const DATASETS = [
 ] as const;
 
 const DATASET_IDS = DATASETS.map((item) => item.id);
+
+function normalizeReportKey(value: string): string {
+  return value.replace(/[\s\r\n\t]/g, "").trim();
+}
+
+const ALL_REPORT_COLUMNS = BUYU_REPORT_COLUMNS.map((label) => ({
+  label,
+  wanted: normalizeReportKey(label),
+}));
+
+const DETAIL_REPORT_COLUMNS = ALL_REPORT_COLUMNS.filter(
+  (col) => col.label !== "消耗" && col.label !== "新增",
+);
+
+function parseMetricValue(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const parsed = Number(String(value).replace(/[元¥％%,\s]/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extractReportMetrics(
+  raw: unknown,
+  columns: { label: string; wanted: string }[],
+): Record<string, number | null> {
+  const result: Record<string, number | null> = {};
+  if (!raw || typeof raw !== "object") {
+    for (const col of columns) result[col.label] = null;
+    return result;
+  }
+  const normalized = new Map<string, unknown>();
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const norm = normalizeReportKey(key);
+    if (!normalized.has(norm)) normalized.set(norm, val);
+  }
+  for (const col of columns) {
+    result[col.label] = parseMetricValue(normalized.get(col.wanted));
+  }
+  return result;
+}
+
+function placementScopeKey(scope: Awaited<ReturnType<typeof resolvePlacementScope>>): string {
+  if (scope.kind === "all") return "all";
+  if (scope.kind === "reject") return "reject";
+  return `ids:${JSON.stringify([...scope.ids].sort())}`;
+}
 
 function dateIsValid(value: string | null): value is string {
   return Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value));
@@ -53,71 +105,208 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     timeZone: "Asia/Shanghai",
   }).format(new Date());
 
-  const placementScope = await resolvePlacementScope(
-    currentUser.dingtalkUserId,
-    currentUser.isEmergency,
-    "project_buyu",
-  );
+  const sectionsParam = searchParams.get("sections");
+  const needDaily = sectionsParam !== "anchors";
+  const needAnchors = sectionsParam !== "daily";
+
+  const [placementScope, anchorPermission] = await Promise.all([
+    resolvePlacementScope(currentUser.dingtalkUserId, currentUser.isEmergency, "project_buyu"),
+    !needAnchors || currentUser.isEmergency
+      ? Promise.resolve(null)
+      : resolvePermission(currentUser.dingtalkUserId, "live_anchor"),
+  ]);
   if (placementScope.kind === "reject") {
     return NextResponse.json({ error: "FORBIDDEN" }, { status: 403 });
   }
-  const anchorPermission = currentUser.isEmergency
-    ? null
-    : await resolvePermission(currentUser.dingtalkUserId, "live_anchor");
-  const canReadAnchors = currentUser.isEmergency || anchorPermission?.scope !== "none";
+  const canReadAnchors =
+    needAnchors && (currentUser.isEmergency || anchorPermission?.scope !== "none");
+  const bypassCache = searchParams.get("refresh") === "1";
+  const sectionKey =
+    sectionsParam === "daily" || sectionsParam === "anchors" ? sectionsParam : "all";
+  const cacheKey = `${sectionKey}|${placementScopeKey(placementScope)}|${canReadAnchors ? 1 : 0}|${from}|${to}|${placementFrom}|${anchorToday}`;
+
+  if (!bypassCache) {
+    const cached = getBuyuOverviewCache(cacheKey);
+    if (cached !== undefined) {
+      return NextResponse.json(cached);
+    }
+  }
+  const writeVersion = beginBuyuOverviewCacheWrite(cacheKey);
 
   try {
     // 捕鱼直播只使用完整的累计日报。日志表保留每日快照，汇总卡片按直播账号最后日期汇总；
     // 小时投放表 placement_row 由投放数据板块单独使用。
-    const dailyReportRows = await db.execute(sql`
-      WITH latest_daily AS (
-        SELECT DISTINCT ON (c.dataset_id, c.live_account_id, c.subaccount_name, c.date)
-          c.dataset_id,
-          c.live_account_id,
-          c.subaccount_name,
-          c.date,
-          c.hour,
-          c.cost_yuan::float AS cost,
-          c.activations::int AS additions,
-          c.payment_yuan::float AS payment,
-          c.raw,
-          a.account_name
-        FROM placement_cumulative_raw c
-        LEFT JOIN live_account a ON a.id = c.live_account_id
-        WHERE c.date BETWEEN ${placementFrom} AND ${to}
-          AND c.raw ? '_source_sheet'
-          AND c.dataset_id IN (${sql.join(
-            DATASET_IDS.map((id) => sql`${id}`),
-            sql`, `,
-          )})
-          ${scopeSql(placementScope, sql`a.agent_dingtalk_user_id`)}
-        ORDER BY c.dataset_id, c.live_account_id, c.subaccount_name, c.date, c.hour DESC
-      )
-      SELECT
-        c.dataset_id,
-        c.live_account_id,
-        c.account_name,
-        c.date,
-        c.cost,
-        c.additions,
-        c.payment,
-        c.raw
-      FROM latest_daily c
-      ORDER BY c.date DESC, c.dataset_id, c.account_name
-    `);
+    // 按需并发查询：sections=daily 只查日报；sections=anchors 只查主播/运营/绑定。
+    const [dailyReportRows, anchors, anchorDaily, accounts, anchorAccounts, operators] =
+      await Promise.all([
+        needDaily
+          ? db.execute(sql`
+              WITH latest_daily AS (
+                SELECT DISTINCT ON (c.dataset_id, c.live_account_id, c.subaccount_name, c.date)
+                  c.dataset_id,
+                  c.live_account_id,
+                  c.subaccount_name,
+                  c.date,
+                  c.hour,
+                  c.cost_yuan::float AS cost,
+                  c.activations::int AS additions,
+                  c.payment_yuan::float AS payment,
+                  c.raw,
+                  a.account_name
+                FROM placement_cumulative_raw c
+                LEFT JOIN live_account a ON a.id = c.live_account_id
+                WHERE c.date BETWEEN ${placementFrom} AND ${to}
+                  AND c.raw ? '_source_sheet'
+                  AND c.dataset_id IN (${sql.join(
+                    DATASET_IDS.map((id) => sql`${id}`),
+                    sql`, `,
+                  )})
+                  ${scopeSql(placementScope, sql`a.agent_dingtalk_user_id`)}
+                ORDER BY c.dataset_id, c.live_account_id, c.subaccount_name, c.date, c.hour DESC
+              )
+              SELECT
+                c.dataset_id,
+                c.live_account_id,
+                c.account_name,
+                c.date,
+                c.cost,
+                c.additions,
+                c.payment,
+                c.raw
+              FROM latest_daily c
+              ORDER BY c.date DESC, c.dataset_id, c.account_name
+            `)
+          : Promise.resolve([]),
+        canReadAnchors
+          ? db.execute(sql`
+            WITH today_sessions AS (
+              SELECT
+                l.id,
+                l.anchor_dingtalk_user_id,
+                l.start_at,
+                l.end_at,
+                l.duration_seconds,
+                ROW_NUMBER() OVER (PARTITION BY l.anchor_dingtalk_user_id ORDER BY l.start_at DESC) AS rn
+              FROM live_session_log l
+              WHERE l.start_at >= (${anchorToday}::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+                AND l.start_at < ((${anchorToday}::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+            ),
+            anchor_stats AS (
+              SELECT
+                anchor_dingtalk_user_id,
+                COUNT(DISTINCT id)::int AS session_count,
+                COALESCE(SUM(duration_seconds), 0)::bigint AS duration_seconds,
+                COALESCE(
+                  json_agg(
+                    json_build_object(
+                      'start', to_char(start_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI'),
+                      'end', to_char(COALESCE(end_at, start_at + interval '4 hours') AT TIME ZONE 'Asia/Shanghai', 'HH24:MI')
+                    ) ORDER BY start_at DESC
+                  ) FILTER (WHERE rn <= 8),
+                  '[]'::json
+                ) AS schedule_slots
+              FROM today_sessions
+              GROUP BY anchor_dingtalk_user_id
+            )
+            SELECT
+              la.business_line,
+              la.dingtalk_user_id,
+              COALESCE(du.name, la.external_name, '未配置姓名') AS name,
+              la.employment_type,
+              la.work_status,
+              COALESCE(s.schedule_slots, '[]'::json) AS schedule_slots,
+              COALESCE(s.session_count, 0)::int AS session_count,
+              COALESCE(s.duration_seconds, 0)::bigint AS duration_seconds
+            FROM live_anchor la
+            LEFT JOIN dingtalk_user du ON du.user_id = la.dingtalk_user_id
+            LEFT JOIN anchor_stats s ON s.anchor_dingtalk_user_id = la.dingtalk_user_id
+            WHERE la.business_line IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
+            ORDER BY la.business_line, la.work_status, name
+          `)
+          : Promise.resolve([]),
+        sectionKey === "all" && canReadAnchors
+          ? db.execute(sql`
+            SELECT
+              la.business_line,
+              ${anchorToday}::date AS date,
+              COUNT(DISTINCT l.anchor_dingtalk_user_id)::int AS active,
+              COALESCE(SUM(l.duration_seconds), 0)::bigint AS duration_seconds
+            FROM live_session_log l
+            INNER JOIN live_account a ON a.id = l.live_account_id
+            INNER JOIN live_anchor la ON la.dingtalk_user_id = l.anchor_dingtalk_user_id
+            WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
+              AND l.start_at >= (${anchorToday}::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+              AND l.start_at < ((${anchorToday}::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+            GROUP BY la.business_line
+            ORDER BY la.business_line
+          `)
+          : Promise.resolve([]),
+        sectionKey === "all"
+          ? db.execute(sql`
+              SELECT
+                a.id,
+                a.account_name,
+                a.product,
+                a.platform,
+                a.platform_account_id,
+                a.platform_uid,
+                a.avatar,
+                a.phone_index,
+                a.placement_label,
+                a.live_status,
+                r.room_no,
+                COALESCE(du.name, '未配置') AS agent_name,
+                du.title AS agent_title,
+                0::float AS month_cost,
+                NULL::float AS month_roi
+              FROM live_account a
+              LEFT JOIN live_room r ON r.id = a.room_id
+              LEFT JOIN dingtalk_user du ON du.user_id = a.agent_dingtalk_user_id
+              WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
+              ORDER BY a.product, a.account_name
+            `)
+          : Promise.resolve([]),
+        canReadAnchors
+          ? db.execute(sql`
+            SELECT
+              b.dingtalk_user_id AS user_id,
+              a.id AS account_id,
+              a.account_name,
+              a.platform,
+              a.platform_account_id,
+              a.platform_uid,
+              a.avatar,
+              a.phone_index,
+              r.room_no,
+              b.time_slots,
+              b.effective_from,
+              b.effective_to
+            FROM account_anchor_default b
+            INNER JOIN live_account a ON a.id = b.account_id
+            LEFT JOIN live_room r ON r.id = a.room_id
+            WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
+              AND b.effective_from <= ${anchorToday}
+              AND (b.effective_to IS NULL OR b.effective_to >= ${anchorToday})
+            ORDER BY b.dingtalk_user_id, a.product, a.account_name
+          `)
+          : Promise.resolve([]),
+        needAnchors
+          ? db.execute(sql`
+              SELECT
+                a.agent_dingtalk_user_id AS user_id,
+                COALESCE(du.name, '未配置') AS name,
+                du.title,
+                COUNT(*)::int AS account_count,
+                COUNT(*) FILTER (WHERE a.live_status = 'living')::int AS living_count
+              FROM live_account a
+              LEFT JOIN dingtalk_user du ON du.user_id = a.agent_dingtalk_user_id
+              WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
+              GROUP BY a.agent_dingtalk_user_id, du.name, du.title
+              ORDER BY account_count DESC, name
+            `)
+          : Promise.resolve([]),
+      ]);
 
-    const normalizeReportKey = (value: string): string => value.replace(/[\s\r\n\t]/g, "").trim();
-    const reportMetric = (raw: unknown, label: string): number | null => {
-      if (!raw || typeof raw !== "object") return null;
-      const wanted = normalizeReportKey(label);
-      const entry = Object.entries(raw as Record<string, unknown>).find(
-        ([key]) => normalizeReportKey(key) === wanted,
-      );
-      if (!entry || entry[1] === null || entry[1] === undefined || entry[1] === "") return null;
-      if (typeof entry[1] === "number") return Number.isFinite(entry[1]) ? entry[1] : null;
-      const parsed = Number(String(entry[1]).replace(/[元¥％%,\s]/g, ""));
-      return Number.isFinite(parsed) ? parsed : null;
-    };
     const normalizeDate = (value: unknown): string => {
       if (value instanceof Date) return value.toISOString().slice(0, 10);
       return String(value ?? "").slice(0, 10);
@@ -173,21 +362,20 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       if (!current || row.date > current) latestReportDateByDataset.set(row.dataset_id, row.date);
     }
     const reportAccounts = new Map<string, { dataset_id: string; account_name: string | null }>();
-    for (const row of dailyMap.values()) {
-      if (row.date !== latestReportDateByDataset.get(row.dataset_id)) continue;
-      reportAccounts.set(`${row.dataset_id}|${row.live_account_id}`, {
-        dataset_id: row.dataset_id,
-        account_name: row.account_name,
-      });
-    }
     const latestAccountRows = new Map<
       string,
       typeof dailyMap extends Map<string, infer T> ? T : never
     >();
     for (const row of dailyMap.values()) {
-      const key = `${row.dataset_id}|${row.live_account_id}`;
-      const current = latestAccountRows.get(key);
-      if (!current || row.date > current.date) latestAccountRows.set(key, row);
+      const acctKey = `${row.dataset_id}|${row.live_account_id}`;
+      if (row.date === latestReportDateByDataset.get(row.dataset_id)) {
+        reportAccounts.set(acctKey, {
+          dataset_id: row.dataset_id,
+          account_name: row.account_name,
+        });
+      }
+      const current = latestAccountRows.get(acctKey);
+      if (!current || row.date > current.date) latestAccountRows.set(acctKey, row);
     }
     const summary = DATASETS.map((item) => {
       const rows = [...latestAccountRows.values()].filter((row) => row.dataset_id === item.id);
@@ -201,191 +389,38 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         cpi: additions > 0 ? cost / additions : null,
       };
     });
-    const dailyRows = [...dailyMap.values()].map((row) => ({
-      ...row,
-      cpi: row.additions > 0 ? row.cost / row.additions : null,
-      realtime_roi: row.cost > 0 ? row.payment / row.cost : null,
-    }));
-    const accountDailyRows = dailyRows.map((row) => ({
-      ...row,
-      cpi: Number(row.additions) > 0 ? Number(row.cost) / Number(row.additions) : null,
-      realtime_roi: Number(row.cost) > 0 ? Number(row.payment) / Number(row.cost) : null,
-      summary_metrics: {
-        year:
-          row.raw &&
-          typeof row.raw === "object" &&
-          typeof (row.raw as Record<string, unknown>)._summary_year === "object"
-            ? (row.raw as Record<string, unknown>)._summary_year
-            : null,
-        month: monthSummaryForDate(row.raw, row.date),
-      },
-    }));
 
+    const summaryCache = new WeakMap<object, Record<string, number | null>>();
     const summaryMetrics = (raw: unknown): Record<string, number | null> | undefined => {
       if (!raw || typeof raw !== "object") return undefined;
-      const result: Record<string, number | null> = {};
-      for (const column of BUYU_REPORT_COLUMNS) {
-        result[column] = reportMetric(raw, column);
-      }
-      return result;
+      const existing = summaryCache.get(raw);
+      if (existing) return existing;
+      const parsed = extractReportMetrics(raw, ALL_REPORT_COLUMNS);
+      summaryCache.set(raw, parsed);
+      return parsed;
     };
-
-    const [anchors, anchorDaily, accounts, anchorAccounts, operators] = await Promise.all([
-      canReadAnchors
-        ? db.execute(sql`
-          SELECT
-            la.business_line,
-            la.dingtalk_user_id,
-            COALESCE(du.name, la.external_name, '未配置姓名') AS name,
-            la.employment_type,
-            la.work_status,
-            (
-              SELECT COALESCE(json_agg(schedule_row), '[]'::json)
-              FROM (
-                SELECT
-                  to_char(live.start_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') AS start,
-                  to_char(COALESCE(live.end_at, live.start_at + interval '4 hours') AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') AS end
-                FROM live_session_log live
-                WHERE live.anchor_dingtalk_user_id = la.dingtalk_user_id
-                  AND live.start_at::date = ${anchorToday}
-                ORDER BY live.start_at DESC
-                LIMIT 8
-              ) schedule_row
-            ) AS schedule_slots,
-            COUNT(DISTINCT l.id)::int AS session_count,
-            COALESCE(SUM(l.duration_seconds), 0)::bigint AS duration_seconds
-          FROM live_anchor la
-          LEFT JOIN dingtalk_user du ON du.user_id = la.dingtalk_user_id
-          LEFT JOIN live_session_log l
-            ON l.anchor_dingtalk_user_id = la.dingtalk_user_id
-            AND l.start_at::date = ${anchorToday}
-          WHERE la.business_line IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
-          GROUP BY la.business_line, la.dingtalk_user_id, du.name, la.external_name,
-            la.employment_type, la.work_status
-          ORDER BY la.business_line, la.work_status, name
-        `)
-        : Promise.resolve([]),
-      canReadAnchors
-        ? db.execute(sql`
-          SELECT
-            la.business_line,
-            (l.start_at AT TIME ZONE 'Asia/Shanghai')::date AS date,
-            COUNT(DISTINCT l.anchor_dingtalk_user_id)::int AS active,
-            COALESCE(SUM(l.duration_seconds), 0)::bigint AS duration_seconds
-          FROM live_session_log l
-          INNER JOIN live_account a ON a.id = l.live_account_id
-          INNER JOIN live_anchor la ON la.dingtalk_user_id = l.anchor_dingtalk_user_id
-          WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
-            AND (l.start_at AT TIME ZONE 'Asia/Shanghai')::date = ${anchorToday}
-          GROUP BY la.business_line, date
-          ORDER BY date, la.business_line
-        `)
-        : Promise.resolve([]),
-      // Keep the account rows used by the project cards, but leave monthly
-      // placement metrics to the投流日志-derived rows above. The previous
-      // per-account correlated monthly scans made this endpoint unnecessarily slow.
-      db.execute(sql`
-      SELECT
-        a.id,
-        a.account_name,
-        a.product,
-        a.platform,
-        a.platform_account_id,
-        a.platform_uid,
-        a.avatar,
-        a.phone_index,
-        a.placement_label,
-        a.live_status,
-        r.room_no,
-        COALESCE(du.name, '未配置') AS agent_name,
-        du.title AS agent_title,
-        0::float AS month_cost,
-        NULL::float AS month_roi
-      FROM live_account a
-      LEFT JOIN live_room r ON r.id = a.room_id
-      LEFT JOIN dingtalk_user du ON du.user_id = a.agent_dingtalk_user_id
-      WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
-      ORDER BY a.product, a.account_name
-    `),
-      canReadAnchors
-        ? db.execute(sql`
-          SELECT
-            b.dingtalk_user_id AS user_id,
-            a.id AS account_id,
-            a.account_name,
-            a.platform,
-            a.platform_account_id,
-            a.platform_uid,
-            a.avatar,
-            a.phone_index,
-            r.room_no,
-            b.time_slots,
-            b.effective_from,
-            b.effective_to
-          FROM account_anchor_default b
-          INNER JOIN live_account a ON a.id = b.account_id
-          LEFT JOIN live_room r ON r.id = a.room_id
-          WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
-            AND b.effective_from <= ${anchorToday}
-            AND (b.effective_to IS NULL OR b.effective_to >= ${anchorToday})
-          ORDER BY b.dingtalk_user_id, a.product, a.account_name
-        `)
-        : Promise.resolve([]),
-      db.execute(sql`
-      SELECT
-        a.agent_dingtalk_user_id AS user_id,
-        COALESCE(du.name, '未配置') AS name,
-        du.title,
-        COUNT(*)::int AS account_count,
-        COUNT(*) FILTER (WHERE a.live_status = 'living')::int AS living_count
-      FROM live_account a
-      LEFT JOIN dingtalk_user du ON du.user_id = a.agent_dingtalk_user_id
-      WHERE a.product IN ('捕鱼大作战', '途游休闲捕鱼', '电玩捕鱼')
-      GROUP BY a.agent_dingtalk_user_id, du.name, du.title
-      ORDER BY account_count DESC, name
-    `),
-    ]);
 
     const labels = new Map<string, string>(DATASETS.map((item) => [item.id, item.label]));
 
-    return NextResponse.json({
+    const payload = {
       summary,
-      daily: (
-        (accountDailyRows.length > 0 ? accountDailyRows : dailyRows) as unknown as Record<
-          string,
-          unknown
-        >[]
-      ).map((row) => ({
-        product: labels.get(String(row.dataset_id)) ?? String(row.dataset_id),
+      daily: [...dailyMap.values()].map((row) => ({
+        product: labels.get(row.dataset_id) ?? row.dataset_id,
         datasetId: row.dataset_id,
         accountId: row.live_account_id,
         accountName: row.account_name,
         date: row.date,
-        cost: Number(row.cost ?? 0),
-        additions: Number(row.additions ?? 0),
-        cpi: row.cpi == null ? null : Number(row.cpi),
-        payment: Number(row.payment ?? 0),
-        realtimeRoi: row.realtime_roi == null ? null : Number(row.realtime_roi),
-        reportMetrics: Object.fromEntries(
-          BUYU_REPORT_COLUMNS.filter((column) => column !== "消耗" && column !== "新增").map(
-            (label) => [label, reportMetric(row.raw, label)],
-          ),
-        ),
+        cost: row.cost,
+        additions: row.additions,
+        cpi: row.additions > 0 ? row.cost / row.additions : null,
+        payment: row.payment,
+        realtimeRoi: row.cost > 0 ? row.payment / row.cost : null,
+        reportMetrics: extractReportMetrics(row.raw, DETAIL_REPORT_COLUMNS),
         summaryMetrics: {
           year: summaryMetrics(
-            (
-              (row as Record<string, unknown>).summary_metrics as
-                | Record<string, unknown>
-                | undefined
-            )?.year,
+            row.raw && typeof row.raw._summary_year === "object" ? row.raw._summary_year : null,
           ),
-          month: summaryMetrics(
-            (
-              (row as Record<string, unknown>).summary_metrics as
-                | Record<string, unknown>
-                | undefined
-            )?.month,
-          ),
+          month: summaryMetrics(monthSummaryForDate(row.raw, row.date)),
         },
       })),
       accountOptions: [...reportAccounts.entries()].map(([key, row]) => ({
@@ -448,9 +483,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         effectiveFrom: row.effective_from,
         effectiveTo: row.effective_to,
       })),
-    });
+    };
+
+    commitBuyuOverviewCacheWrite(cacheKey, writeVersion, payload);
+
+    return NextResponse.json(payload);
   } catch (error) {
     console.error("[/api/projects/buyu/overview]", error);
     return NextResponse.json({ error: "INTERNAL" }, { status: 500 });
+  } finally {
+    finishBuyuOverviewCacheWrite(cacheKey, writeVersion);
   }
 }
