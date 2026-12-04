@@ -35,6 +35,7 @@ export * from "./people-performance";
 export * from "./placements";
 export * from "./project-shared-state";
 export * from "./recruitment-center";
+export * from "./recruit-v2";
 export * from "./schedule-override";
 export * from "./software";
 export * from "./user-preset";

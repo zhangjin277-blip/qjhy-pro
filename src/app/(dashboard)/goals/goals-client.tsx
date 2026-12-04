@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { businessDate } from "@/lib/business-date";
 import {
+  GOAL_SOURCE_LABELS,
   formatGoalValue as fmt,
   pendingTeamMetricGoals,
   allocationBindingKey,
@@ -18,6 +19,7 @@ import {
   type GoalDefinition,
   type GoalList,
   type GoalRevision,
+  type GoalSource,
 } from "@/modules/goals";
 import styles from "./goals.module.css";
 import { MetricPicker, bindingForProject } from "./metric-picker";
@@ -105,6 +107,16 @@ function empty(period: string): GoalDefinition {
     team_parent_id: null,
   };
 }
+function nextGoalPeriod(period: string): string {
+  if (period.includes("Q")) {
+    const year = Number(period.slice(0, 4));
+    const q = Number(period.slice(-1));
+    return q >= 4 ? `${year + 1}-Q1` : `${year}-Q${q + 1}`;
+  }
+  const year = Number(period.slice(0, 4));
+  const month = Number(period.slice(5, 7));
+  return month >= 12 ? `${year + 1}-01` : `${year}-${String(month + 1).padStart(2, "0")}`;
+}
 export function GoalsClient({
   initial,
   initialFilters,
@@ -127,6 +139,7 @@ export function GoalsClient({
       ? initialFilters.status
       : "all";
   const [period, setPeriod] = useState(initialPeriod),
+    [quarterYearInput, setQuarterYearInput] = useState(initialPeriod.slice(0, 4)),
     [project, setProject] = useState(initialFilters?.project || "全部项目"),
     [status, setStatus] = useState(initialStatus);
   const { data, reload, loading: periodLoading, error: listError } = useGoalList(initial, period);
@@ -329,12 +342,52 @@ export function GoalsClient({
     setAsOf(g?.as_of ?? businessDate());
     setEvidence(g?.evidence ?? "");
   }
-  function openGroup(nextMode: "edit" | "close", goals: Goal[]) {
+  function openGroup(nextMode: "edit" | "close" | "publish" | "copy", goals: Goal[]) {
     if (goals.some((g) => g.read_only)) return;
     const first = goals[0];
     if (!first) return;
     if (nextMode === "edit" && (first.team_parent_id || first.binding?.selection === "operators")) {
       openPersonal(goals);
+      return;
+    }
+    if (nextMode === "publish") {
+      open("action", first, "publish");
+      setGroupSelection(goals);
+      const pendingAll = new Map<string, Goal>();
+      const teamGroupItems =
+        groupGoals(data.items).find((group) => group.items.some((item) => item.id === first.id))
+          ?.items ?? goals;
+      for (const goal of goals) {
+        for (const child of pendingTeamMetricGoals(goal, teamGroupItems, data.items)) {
+          pendingAll.set(child.id, child);
+        }
+      }
+      setPublicationChildren([...pendingAll.values()]);
+      return;
+    }
+    if (nextMode === "copy") {
+      const targetPeriod = first.period === period ? nextGoalPeriod(period) : period;
+      open("edit");
+      setDefinition({
+        ...definitionOf(first),
+        period: targetPeriod,
+        parent_id: null,
+        team_parent_id: null,
+        confirmed: false,
+      });
+      setAdditionalMetrics(
+        goals.slice(1).flatMap((g) => {
+          const draft = draftFromDefinition({
+            ...definitionOf(g),
+            period: targetPeriod,
+            parent_id: null,
+            team_parent_id: null,
+            confirmed: false,
+          });
+          return draft ? [draft] : [];
+        }),
+      );
+      setReason(`复制 ${first.period} 整组目标`);
       return;
     }
     open(nextMode === "edit" ? "edit" : "action", first, "close");
@@ -395,9 +448,43 @@ export function GoalsClient({
     });
     setReason("复制目标定义（不复制完成值）");
   }
-  function submit() {
-    if (!reason.trim()) {
-      setError("请填写本次操作原因");
+  const reasonRequired =
+    (mode === "edit" && !!selected) ||
+    (mode === "action" &&
+      (action === "close" ||
+        action === "delete" ||
+        action === "reopen" ||
+        action === "refresh-accounts"));
+
+  function submit(publishAfterCreate = false) {
+    const trimmedReason = reason.trim();
+    if (reasonRequired && !trimmedReason) {
+      const msg = "请填写本次操作原因";
+      setError(msg);
+      toast.error(msg);
+      return;
+    }
+    const finalReason =
+      trimmedReason ||
+      (mode === "progress"
+        ? "填报进度"
+        : mode === "action"
+          ? groupSelection.length && action === "publish"
+            ? "整组发布目标"
+            : actionLabel[action] || "发布目标"
+          : publishAfterCreate
+            ? "新建并发布目标"
+            : "新建目标");
+    if (mode === "action" && groupSelection.length > 0 && action === "publish") {
+      void save({
+        action: "publish-group",
+        goals: groupSelection.map((g) => ({ id: g.id, version: g.version })),
+        children: publishChildren
+          ? publicationChildren.map((g) => ({ id: g.id, version: g.version }))
+          : [],
+        include_children: publishChildren,
+        reason: finalReason,
+      });
       return;
     }
     if (
@@ -410,7 +497,7 @@ export function GoalsClient({
         action: "publish-team",
         goal: { id: selected.id, version: selected.version },
         children: publicationChildren.map((g) => ({ id: g.id, version: g.version })),
-        reason,
+        reason: finalReason,
       });
       return;
     }
@@ -420,7 +507,9 @@ export function GoalsClient({
           independentDefinitions ?? metricDefinitions(definition, additionalMetrics),
         );
       } catch (error) {
-        setError(error instanceof Error ? error.message : "请核对指标权重");
+        const msg = error instanceof Error ? error.message : "请核对指标权重";
+        setError(msg);
+        toast.error(msg);
         return;
       }
     }
@@ -431,7 +520,7 @@ export function GoalsClient({
           goals: groupSelection
             .filter((g) => g.status === "published")
             .map((g) => ({ id: g.id, version: g.version })),
-          reason,
+          reason: finalReason,
         });
       } else {
         const definitions =
@@ -445,7 +534,7 @@ export function GoalsClient({
             definition: item,
           };
         });
-        void save({ action: "edit-group", entries, reason });
+        void save({ action: "edit-group", entries, reason: finalReason });
       }
       return;
     }
@@ -459,13 +548,25 @@ export function GoalsClient({
         action: "save-metrics",
         definitions,
         edit: selected ? { id: selected.id, version: selected.version } : null,
-        reason,
+        ...(publishAfterCreate && !selected ? { publish: true } : {}),
+        reason: finalReason,
       });
     } else if (mode === "edit")
       void save(
         selected
-          ? { action: "edit", id: selected.id, version: selected.version, definition, reason }
-          : { action: "create", definition, reason },
+          ? {
+              action: "edit",
+              id: selected.id,
+              version: selected.version,
+              definition,
+              reason: finalReason,
+            }
+          : {
+              action: "create",
+              definition,
+              ...(publishAfterCreate ? { publish: true } : {}),
+              reason: finalReason,
+            },
       );
     else if (selected)
       void save(
@@ -477,9 +578,9 @@ export function GoalsClient({
               actual: actual === "" ? null : Number(actual),
               as_of: actual === "" ? null : asOf,
               evidence,
-              reason,
+              reason: finalReason,
             }
-          : { action, id: selected.id, version: selected.version, reason },
+          : { action, id: selected.id, version: selected.version, reason: finalReason },
       );
   }
   const revisionsText = (revision: GoalRevision) =>
@@ -490,7 +591,7 @@ export function GoalsClient({
       .map(([key, label]) => {
         const display = (v: unknown) =>
           key === "binding" && v && typeof v === "object" && "source" in v
-            ? `${v.source === "douyin" ? "抖音主播明细" : "捕鱼投流日志"} · ${"selection" in v && v.selection === "all" ? "整个产品" : "selection" in v && v.selection === "operators" ? "按运营人员" : "指定账号"}`
+            ? `${GOAL_SOURCE_LABELS[v.source as GoalSource] ?? String(v.source)} · ${"selection" in v && v.selection === "all" ? "整个产品" : "selection" in v && v.selection === "operators" ? "按运营人员" : "指定账号"}`
             : key === "owner_ids" && Array.isArray(v)
               ? v.map((id) => names.get(String(id)) ?? "已绑定员工").join("、")
               : key === "dept_id"
@@ -584,10 +685,12 @@ export function GoalsClient({
                 type="button"
                 aria-pressed={period.includes("Q")}
                 onClick={() => {
-                  if (!period.includes("Q"))
+                  if (!period.includes("Q")) {
+                    setQuarterYearInput(period.slice(0, 4));
                     setPeriod(
                       `${period.slice(0, 4)}-Q${Math.ceil(Number(period.slice(5, 7)) / 3)}`,
                     );
+                  }
                 }}
               >
                 季度目标
@@ -600,8 +703,16 @@ export function GoalsClient({
                   type="number"
                   min="2000"
                   max="2099"
-                  value={period.slice(0, 4)}
-                  onChange={(e) => setPeriod(`${e.target.value}-Q${period.slice(-1)}`)}
+                  value={quarterYearInput}
+                  onChange={(e) => {
+                    const nextYear = e.target.value;
+                    setQuarterYearInput(nextYear);
+                    if (/^\d{4}$/.test(nextYear)) {
+                      const num = Number(nextYear);
+                      if (num >= 2000 && num <= 2099) setPeriod(`${nextYear}-Q${period.slice(-1)}`);
+                    }
+                  }}
+                  onBlur={() => setQuarterYearInput(period.slice(0, 4))}
                   style={{ width: 85 }}
                 />
                 <select
@@ -663,7 +774,7 @@ export function GoalsClient({
             正在加载本期目标进度…
           </p>
         )}
-        {!periodLoading && (
+        <div style={periodLoading ? { opacity: 0.55, pointerEvents: "none" } : undefined}>
           <GoalGroupsTable
             items={rows}
             allItems={data.items}
@@ -675,7 +786,7 @@ export function GoalsClient({
             onGroupOpen={openGroup}
             onSplit={setSplitSelection}
           />
-        )}
+        </div>
         {!periodLoading && !rows.length && (
           <div className={styles.empty}>
             当前周期暂无符合条件的目标。可新建目标，或切换周期查看。
@@ -754,7 +865,9 @@ export function GoalsClient({
                   ? "目标调整记录"
                   : mode === "action"
                     ? groupSelection.length
-                      ? "整组归档目标"
+                      ? action === "publish"
+                        ? "整组发布目标"
+                        : "整组归档目标"
                       : actionLabel[action]
                     : "目标详情"}
           </DialogTitle>
@@ -873,63 +986,78 @@ export function GoalsClient({
               />
               <fieldset className={styles.periodField}>
                 <legend>项目</legend>
-                <Autocomplete.Root
-                  value={definition.project}
-                  disabled={groupSelection.length > 0 || !!definition.team_parent_id}
-                  openOnInputClick
-                  items={[
+                {(() => {
+                  const projectOptions = [
                     ...new Set([
                       "斗地主",
                       "三冰",
                       "造化",
                       "捕鱼",
+                      "剪辑",
+                      "AIGC漫剧",
+                      "商务招募",
+                      "招聘",
                       ...data.items.map((g) => g.project),
                     ]),
-                  ]}
-                  onValueChange={(project) =>
-                    setDefinition({
-                      ...definition,
-                      project,
-                      owner_ids: [],
-                      owner_labels: [],
-                      binding: bindingForProject(project),
-                      metric: bindingForProject(project) ? "" : definition.metric,
-                      confirmed: false,
-                      parent_id: null,
-                    })
-                  }
-                >
-                  <Autocomplete.InputGroup className={styles.projectInputGroup}>
-                    <Autocomplete.Input aria-label="项目" placeholder="选择或输入项目" />
-                    <Autocomplete.Trigger
-                      className={styles.projectTrigger}
-                      aria-label="展开项目选项"
+                  ];
+                  return (
+                    <Autocomplete.Root
+                      value={definition.project}
+                      disabled={groupSelection.length > 0 || !!definition.team_parent_id}
+                      openOnInputClick
+                      items={projectOptions}
+                      filter={(itemValue, query) => {
+                        const q = query.trim().toLowerCase();
+                        if (!q || projectOptions.some((option) => option.toLowerCase() === q))
+                          return true;
+                        return itemValue.toLowerCase().includes(q);
+                      }}
+                      onValueChange={(project) =>
+                        setDefinition({
+                          ...definition,
+                          project,
+                          owner_ids: [],
+                          owner_labels: [],
+                          binding: bindingForProject(project),
+                          metric: bindingForProject(project) ? "" : definition.metric,
+                          confirmed: false,
+                          parent_id: null,
+                        })
+                      }
                     >
-                      <ChevronDown size={14} />
-                    </Autocomplete.Trigger>
-                  </Autocomplete.InputGroup>
-                  <Autocomplete.Portal>
-                    <Autocomplete.Positioner
-                      className={styles.projectPositioner}
-                      sideOffset={4}
-                      align="start"
-                    >
-                      <Autocomplete.Popup className={styles.projectPopup}>
-                        <Autocomplete.List>
-                          {(project: string) => (
-                            <Autocomplete.Item
-                              key={project}
-                              value={project}
-                              className={styles.projectOption}
-                            >
-                              {project}
-                            </Autocomplete.Item>
-                          )}
-                        </Autocomplete.List>
-                      </Autocomplete.Popup>
-                    </Autocomplete.Positioner>
-                  </Autocomplete.Portal>
-                </Autocomplete.Root>
+                      <Autocomplete.InputGroup className={styles.projectInputGroup}>
+                        <Autocomplete.Input aria-label="项目" placeholder="选择或输入项目" />
+                        <Autocomplete.Trigger
+                          className={styles.projectTrigger}
+                          aria-label="展开项目选项"
+                        >
+                          <ChevronDown size={14} />
+                        </Autocomplete.Trigger>
+                      </Autocomplete.InputGroup>
+                      <Autocomplete.Portal>
+                        <Autocomplete.Positioner
+                          className={styles.projectPositioner}
+                          sideOffset={4}
+                          align="start"
+                        >
+                          <Autocomplete.Popup className={styles.projectPopup}>
+                            <Autocomplete.List>
+                              {(project: string) => (
+                                <Autocomplete.Item
+                                  key={project}
+                                  value={project}
+                                  className={styles.projectOption}
+                                >
+                                  {project}
+                                </Autocomplete.Item>
+                              )}
+                            </Autocomplete.List>
+                          </Autocomplete.Popup>
+                        </Autocomplete.Positioner>
+                      </Autocomplete.Portal>
+                    </Autocomplete.Root>
+                  );
+                })()}
               </fieldset>
               <label className={styles.full}>
                 归属部门
@@ -1200,7 +1328,7 @@ export function GoalsClient({
               </p>
             </div>
           )}
-          {mode === "action" && selected && groupSelection.length > 0 && (
+          {mode === "action" && selected && groupSelection.length > 0 && action === "close" && (
             <div className={styles.detail}>
               <p>
                 确认归档以下{groupSelection.filter((g) => g.status === "published").length}
@@ -1224,6 +1352,64 @@ export function GoalsClient({
                     .join("、")}
                   。
                 </p>
+              )}
+            </div>
+          )}
+          {mode === "action" && selected && groupSelection.length > 0 && action === "publish" && (
+            <div className={styles.detail}>
+              {groupSelection.some((g) => g.status === "draft") ? (
+                <>
+                  <p>
+                    确认整组发布以下 {groupSelection.filter((g) => g.status === "draft").length}{" "}
+                    项待发布团队指标？发布后将在工作台对应周期展示。
+                  </p>
+                  <ul>
+                    {groupSelection
+                      .filter((g) => g.status === "draft")
+                      .map((g) => (
+                        <li key={g.id}>
+                          {g.metric} · {fmt(g.target, g.unit)}
+                        </li>
+                      ))}
+                  </ul>
+                </>
+              ) : (
+                <p>该组团队指标均已发布，本次将发布下属待确认的个人目标。</p>
+              )}
+              {publicationChildren.length > 0 && (
+                <div className={styles.publicationPanel} style={{ marginTop: 12 }}>
+                  {groupSelection.some((g) => g.status === "draft") ? (
+                    <label className={styles.publicationChoice}>
+                      <input
+                        type="checkbox"
+                        checked={publishChildren}
+                        disabled={busy}
+                        onChange={(e) => setPublishChildren(e.target.checked)}
+                      />
+                      <span>
+                        <strong>同时发布下属个人目标</strong>
+                        <small>
+                          共 {publicationChildren.length}{" "}
+                          项待确认个人目标；取消勾选则只发布团队指标。
+                        </small>
+                      </span>
+                    </label>
+                  ) : (
+                    <strong>待发布个人目标 · {publicationChildren.length} 项</strong>
+                  )}
+                  {(publishChildren || !groupSelection.some((g) => g.status === "draft")) && (
+                    <div className={styles.publicationList}>
+                      {publicationChildren.map((g) => (
+                        <div key={g.id}>
+                          <span>
+                            {people(g)} · {g.metric}
+                          </span>
+                          <strong>{fmt(g.target, g.unit)}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -1318,19 +1504,40 @@ export function GoalsClient({
                   </p>
                 </div>
               )}
+              {mode === "edit" && selected && !selected.binding && selected.actual !== null && (
+                <p className={styles.warning}>
+                  提示：若修改统计口径、负责人或周期等关键配置，已填报的人工完成值将被清空，需重新填报；仅改目标值不影响完成值。
+                </p>
+              )}
               <label className={styles.form} style={{ display: "flex", flexDirection: "column" }}>
-                操作原因
+                操作原因{reasonRequired ? "（必填）" : "（选填，留空自动填充）"}
                 <input
                   aria-label="操作原因"
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
-                  placeholder="用于保留本次调整记录"
+                  placeholder={
+                    reasonRequired ? "请填写本次调整/归档/删除原因" : "选填，留空将自动记录默认说明"
+                  }
                 />
               </label>
               <div className={styles.actions} style={{ justifyContent: "flex-end", marginTop: 18 }}>
                 <button className={styles.button} disabled={busy} onClick={() => setMode(null)}>
                   取消
                 </button>
+                {mode === "edit" && !selected && data.access.publish && (
+                  <button
+                    className={styles.button}
+                    disabled={
+                      busy ||
+                      (!independentDefinitions &&
+                        !!definition.binding &&
+                        sourceOptions.status !== "ready")
+                    }
+                    onClick={() => submit(false)}
+                  >
+                    {busy ? "保存中…" : "仅存草稿"}
+                  </button>
+                )}
                 <button
                   className={
                     mode === "action" && action === "delete" ? styles.danger : styles.primary
@@ -1341,21 +1548,26 @@ export function GoalsClient({
                       action === "refresh-accounts" &&
                       sourceOptions.status !== "ready") ||
                     (mode === "edit" &&
+                      !selected &&
                       !independentDefinitions &&
                       !!definition.binding &&
                       sourceOptions.status !== "ready")
                   }
-                  onClick={submit}
+                  onClick={() => submit(mode === "edit" && !selected && data.access.publish)}
                 >
                   {busy
                     ? "保存中…"
                     : mode === "edit"
                       ? selected
                         ? "保存调整"
-                        : "保存草稿"
+                        : data.access.publish
+                          ? "保存并发布"
+                          : "保存草稿"
                       : mode === "progress"
                         ? "保存进度"
-                        : actionLabel[action]}
+                        : groupSelection.length && action === "publish"
+                          ? "确认整组发布"
+                          : actionLabel[action]}
                 </button>
               </div>
             </>

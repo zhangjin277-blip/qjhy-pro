@@ -4,15 +4,19 @@ export type {
   GoalList,
   GoalRevision,
   GoalBinding,
+  GoalSource,
   GoalSourceResult,
   PersonalTeamOption,
 } from "./types";
 export {
+  GOAL_SOURCES,
+  GOAL_SOURCE_LABELS,
   DOUYIN_GOAL_GROUPS,
   BUYU_GOAL_GROUPS,
   SOURCE_PRODUCTS,
   BUYU_TOTAL_PRODUCT,
   BUYU_SOURCE_PRODUCTS,
+  goalGroups,
   goalMetrics,
   metricOption,
 } from "./catalog";

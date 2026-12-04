@@ -1,4 +1,5 @@
 "use client";
+import { useState } from "react";
 import type { GoalDefinition } from "@/modules/goals";
 import { goalMetricWeights } from "@/modules/goals/weights";
 import styles from "./goals.module.css";
@@ -10,9 +11,14 @@ export function GoalWeightsEditor({
   definitions: GoalDefinition[];
   onChange: (definitions: GoalDefinition[]) => void;
 }) {
-  const custom = definitions.some((d) => d.weight != null);
+  const hasCustomWeights = definitions.some((d) => d.weight != null);
+  const [customMode, setCustomMode] = useState(hasCustomWeights);
+  const custom = customMode || hasCustomWeights;
   const weights = goalMetricWeights(definitions);
   const total = definitions.reduce((sum, d) => sum + (d.weight ?? 0), 0);
+  const remaining = Number((100 - total).toFixed(2));
+  const emptyIndexes = definitions.map((d, i) => (d.weight == null ? i : -1)).filter((i) => i >= 0);
+  if (definitions.length <= 1) return null;
   return (
     <fieldset className={`${styles.full} ${styles.metricSettings}`}>
       <legend>综合进度 · 指标权重</legend>
@@ -22,9 +28,11 @@ export function GoalWeightsEditor({
           aria-label="指标权重分配方式"
           value={custom ? "custom" : "equal"}
           onChange={(e) => {
-            if (e.target.value === "equal")
+            if (e.target.value === "equal") {
+              setCustomMode(false);
               onChange(definitions.map((d) => ({ ...d, weight: null })));
-            else {
+            } else {
+              setCustomMode(true);
               const each = Math.floor(10000 / definitions.length) / 100;
               onChange(
                 definitions.map((d, i) => ({
@@ -51,19 +59,41 @@ export function GoalWeightsEditor({
               step="0.01"
               disabled={!custom}
               value={custom ? (item.weight ?? "") : Number((weights[index] ?? 0).toFixed(2))}
-              onChange={(e) =>
+              onChange={(e) => {
+                setCustomMode(true);
                 onChange(
                   definitions.map((d, i) =>
                     i === index
                       ? { ...d, weight: e.target.value === "" ? null : Number(e.target.value) }
                       : d,
                   ),
-                )
-              }
+                );
+              }}
             />
           </label>
         ))}
       </div>
+      {custom && Math.abs(total - 100) > 0.001 && remaining >= 0 && (
+        <div className={styles.actions} style={{ marginTop: 6 }}>
+          <button
+            type="button"
+            className={styles.secondary}
+            onClick={() => {
+              const targetIndex =
+                emptyIndexes.length === 1 ? emptyIndexes[0] : definitions.length - 1;
+              if (targetIndex === undefined) return;
+              const othersSum = definitions.reduce(
+                (sum, d, i) => (i === targetIndex ? sum : sum + (d.weight ?? 0)),
+                0,
+              );
+              const fill = Math.max(0, Number((100 - othersSum).toFixed(2)));
+              onChange(definitions.map((d, i) => (i === targetIndex ? { ...d, weight: fill } : d)));
+            }}
+          >
+            自动补齐{emptyIndexes.length === 1 ? "空项" : "最后一项"}至 100%
+          </button>
+        </div>
+      )}
       <p className={custom && Math.abs(total - 100) > 0.001 ? styles.warning : styles.muted}>
         {custom
           ? `当前合计 ${Number(total.toFixed(2))}%，须为100%。`

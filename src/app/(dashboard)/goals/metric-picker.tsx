@@ -1,13 +1,15 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  BUYU_GOAL_GROUPS,
   BUYU_TOTAL_PRODUCT,
-  DOUYIN_GOAL_GROUPS,
+  GOAL_SOURCES,
+  GOAL_SOURCE_LABELS,
   SOURCE_PRODUCTS,
+  goalGroups,
   goalMetrics,
   type GoalBinding,
   type GoalDefinition,
+  type GoalSource,
 } from "@/modules/goals";
 import type { GoalPreview } from "@/modules/goals/types";
 import { GoalPreviewValue } from "./goal-preview-value";
@@ -31,6 +33,46 @@ export function bindingForProject(project: string): GoalBinding | null {
     return {
       source: "buyu",
       product: BUYU_TOTAL_PRODUCT,
+      field: "",
+      selection: "all",
+      account_ids: [],
+      direction: "gte",
+      qualification: null,
+    };
+  if (project === "剪辑")
+    return {
+      source: "editing",
+      product: "editing_all",
+      field: "",
+      selection: "all",
+      account_ids: [],
+      direction: "gte",
+      qualification: null,
+    };
+  if (project === "AIGC漫剧")
+    return {
+      source: "ai_comic",
+      product: "ai_comic_all",
+      field: "",
+      selection: "all",
+      account_ids: [],
+      direction: "gte",
+      qualification: null,
+    };
+  if (project === "商务招募")
+    return {
+      source: "recruitment",
+      product: "business_anchor",
+      field: "",
+      selection: "all",
+      account_ids: [],
+      direction: "gte",
+      qualification: null,
+    };
+  if (project === "招聘")
+    return {
+      source: "recruitment",
+      product: "hr_recruitment",
       field: "",
       selection: "all",
       account_ids: [],
@@ -93,7 +135,7 @@ export function MetricPicker({
   const [loading, setLoading] = useState(false);
   const source = b?.source;
   const all = useMemo(() => (source ? goalMetrics(source) : []), [source]);
-  const groups = source === "buyu" ? BUYU_GOAL_GROUPS : DOUYIN_GOAL_GROUPS;
+  const groups = source ? goalGroups(source) : [];
   const activeGroup = groups.includes(group) ? group : groups[0];
   const visible = all.filter((m) =>
     search
@@ -187,6 +229,7 @@ export function MetricPicker({
             setError("");
             if (s === "manual") {
               setPreviews([]);
+              onAdditionalMetricsChange([]);
               onChange({
                 ...value,
                 binding: null,
@@ -197,7 +240,7 @@ export function MetricPicker({
               });
               return;
             }
-            const source = s as "douyin" | "buyu";
+            const source = s as GoalSource;
             const item = SOURCE_PRODUCTS[source].find((x) => x.id === p);
             const binding: GoalBinding = {
               source,
@@ -208,10 +251,23 @@ export function MetricPicker({
               direction: "gte",
               qualification: null,
             };
+            const defaultProject =
+              source === "buyu"
+                ? "捕鱼"
+                : source === "editing"
+                  ? "剪辑"
+                  : source === "ai_comic"
+                    ? "AIGC漫剧"
+                    : source === "recruitment"
+                      ? p === "hr_recruitment"
+                        ? "招聘"
+                        : "商务招募"
+                      : (item?.name ?? value.project);
             setPreviews([]);
+            onAdditionalMetricsChange([]);
             onChange({
               ...value,
-              project: source === "buyu" ? "捕鱼" : (item?.name ?? value.project),
+              project: defaultProject,
               binding,
               owner_ids: [],
               owner_labels: [],
@@ -221,9 +277,9 @@ export function MetricPicker({
             });
           }}
         >
-          <option value="manual">人工指标（招聘等 / 保留原目标）</option>
-          {(["douyin", "buyu"] as const).map((s) => (
-            <optgroup key={s} label={s === "douyin" ? "抖音 · 主播明细" : "捕鱼 · 投流日志"}>
+          <option value="manual">人工指标（自定义 / 保留原目标）</option>
+          {GOAL_SOURCES.map((s) => (
+            <optgroup key={s} label={GOAL_SOURCE_LABELS[s]}>
               {SOURCE_PRODUCTS[s].map((p) => (
                 <option key={p.id} value={`${s}:${p.id}`}>
                   {s === "buyu" ? "捕鱼 / " : ""}
@@ -311,6 +367,12 @@ export function MetricPicker({
                   <strong>{item.metric}</strong>
                   <label>
                     目标值（{item.unit}）
+                    {item.unit === "元" && item.target != null && item.target >= 10000 && (
+                      <small className={styles.muted}>
+                        {" "}
+                        ≈ {Number((item.target / 10000).toFixed(2))} 万
+                      </small>
+                    )}
                     <input
                       aria-label={`目标值·${item.metric}`}
                       type="number"
@@ -403,9 +465,41 @@ export function MetricPicker({
                   onChange={(e) => setAccountSearch(e.target.value)}
                 />
               </label>
+              <div className={styles.actions} style={{ marginTop: 6, marginBottom: 4 }}>
+                <button
+                  type="button"
+                  className={styles.secondary}
+                  disabled={!options?.accounts.length}
+                  onClick={() => {
+                    const q = accountSearch.trim().toLowerCase();
+                    const visibleIds = (options?.accounts ?? [])
+                      .filter((a) => !q || a.name.toLowerCase().includes(q))
+                      .map((a) => a.id);
+                    change({
+                      ...b,
+                      account_ids: [...new Set([...b.account_ids, ...visibleIds])].sort(),
+                    });
+                  }}
+                >
+                  全选当前
+                </button>
+                <button
+                  type="button"
+                  className={styles.secondary}
+                  disabled={!b.account_ids.length}
+                  onClick={() => change({ ...b, account_ids: [] })}
+                >
+                  清空已选
+                </button>
+              </div>
               <div className={styles.owners} style={{ marginTop: 6 }}>
                 {options?.accounts
-                  .filter((a) => a.name.includes(accountSearch) || b.account_ids.includes(a.id))
+                  .filter(
+                    (a) =>
+                      !accountSearch.trim() ||
+                      a.name.toLowerCase().includes(accountSearch.trim().toLowerCase()) ||
+                      b.account_ids.includes(a.id),
+                  )
                   .map((a) => (
                     <button
                       type="button"

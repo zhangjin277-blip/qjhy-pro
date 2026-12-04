@@ -926,6 +926,8 @@ function moduleEmoji(m: ModuleKey): string {
       return "📋";
     case "business_recruitment":
       return "📝";
+    case "recruit_v2":
+      return "🌟";
     case "courses":
       return "📚";
     case "procurement":

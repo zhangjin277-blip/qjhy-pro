@@ -20,7 +20,15 @@ import {
   type BuyuSourceRow,
   type SourceValue,
 } from "./source-rules";
-import type { Goal, GoalAccess, GoalBinding, GoalAccountValue } from "./types";
+import type { Goal, GoalAccess, GoalBinding, GoalAccountValue, GoalSource } from "./types";
+import {
+  editingAccountsForScope,
+  editingValue,
+  aiComicAccountsForScope,
+  aiComicValue,
+  recruitmentAccountsForScope,
+  recruitmentValue,
+} from "./extended-sources";
 
 export interface GoalAccountOption {
   id: string;
@@ -29,18 +37,50 @@ export interface GoalAccountOption {
   unassigned?: boolean;
   products?: string[];
 }
+export interface GoalSourceOptionsResult {
+  accounts: {
+    id: string;
+    name: string;
+    operator_ids?: string[];
+    products?: string[];
+  }[];
+  unassignedAccounts: number;
+  unassignedOperators: number;
+  users: { id: string; name: string }[];
+  allowAll: boolean;
+}
 interface SourceScope {
   full: boolean;
   userIds: string[];
   brokerIds: string[];
 }
-export async function goalSourceScope(
-  actor: GoalAccess,
-  source: "douyin" | "buyu",
-): Promise<SourceScope> {
+export interface GoalSourceCache {
+  scope: Map<string, Promise<SourceScope>>;
+  accounts: Map<string, Promise<GoalAccountOption[]>>;
+  options: Map<string, Promise<GoalSourceOptionsResult>>;
+}
+export function createGoalSourceCache(): GoalSourceCache {
+  return {
+    scope: new Map(),
+    accounts: new Map(),
+    options: new Map(),
+  };
+}
+const SOURCE_PERMISSION_MODULE: Record<
+  GoalSource,
+  "anchors" | "project_buyu" | "editing_workflow" | "project_ai_comic" | "business_recruitment"
+> = {
+  douyin: "anchors",
+  buyu: "project_buyu",
+  editing: "editing_workflow",
+  ai_comic: "project_ai_comic",
+  recruitment: "business_recruitment",
+};
+
+export async function goalSourceScope(actor: GoalAccess, source: GoalSource): Promise<SourceScope> {
   const permission = actor.isEmergency
     ? { scope: "all", delegatedUserIds: null }
-    : await resolvePermission(actor.userId, source === "douyin" ? "anchors" : "project_buyu");
+    : await resolvePermission(actor.userId, SOURCE_PERMISSION_MODULE[source]);
   const delegated = permission.delegatedUserIds;
   if (
     permission.scope === "none" ||
@@ -89,12 +129,15 @@ function oneOf(column: SQL, values: string[]) {
 }
 async function accountsForScope(
   scope: SourceScope,
-  source: "douyin" | "buyu",
+  source: GoalSource,
   product: string,
   departmentId: string | null = null,
   includeUnassigned = false,
 ): Promise<GoalAccountOption[]> {
   if (!SOURCE_PRODUCTS[source].some((p) => p.id === product)) fail("来源产品未配置");
+  if (source === "editing") return editingAccountsForScope(scope, departmentId);
+  if (source === "ai_comic") return aiComicAccountsForScope(product);
+  if (source === "recruitment") return recruitmentAccountsForScope(scope, product, departmentId);
   if (source === "douyin") {
     const scopeRule = scope.full
       ? { kind: "all" as const }
@@ -147,38 +190,98 @@ function goalOwnerScope(actor: GoalAccess): SQL {
   return sql`false`;
 }
 
-export async function goalSourceOptions(
+function cachedGoalSourceScope(
   actor: GoalAccess,
-  source: "douyin" | "buyu",
+  source: GoalSource,
+  cache?: GoalSourceCache,
+): Promise<SourceScope> {
+  if (!cache) return goalSourceScope(actor, source);
+  const existing = cache.scope.get(source);
+  if (existing) return existing;
+  const pending = goalSourceScope(actor, source);
+  cache.scope.set(source, pending);
+  return pending;
+}
+
+function cachedAccountsForScope(
+  scope: SourceScope,
+  source: GoalSource,
   product: string,
   departmentId: string | null = null,
-) {
+  includeUnassigned = false,
+  cache?: GoalSourceCache,
+): Promise<GoalAccountOption[]> {
+  if (!cache) return accountsForScope(scope, source, product, departmentId, includeUnassigned);
+  const key = includeUnassigned
+    ? JSON.stringify([source, product, departmentId, true])
+    : JSON.stringify([source, product, departmentId]);
+  const existing = cache.accounts.get(key);
+  if (existing) return existing;
+  if (!includeUnassigned) {
+    const withUnassigned = cache.accounts.get(
+      JSON.stringify([source, product, departmentId, true]),
+    );
+    if (withUnassigned) {
+      const derived = withUnassigned.then((rows) => rows.filter((a) => !a.unassigned));
+      cache.accounts.set(key, derived);
+      return derived;
+    }
+  }
+  const pending = accountsForScope(scope, source, product, departmentId, includeUnassigned);
+  cache.accounts.set(key, pending);
+  return pending;
+}
+
+export async function goalSourceOptions(
+  actor: GoalAccess,
+  source: GoalSource,
+  product: string,
+  departmentId: string | null = null,
+  cache?: GoalSourceCache,
+): Promise<GoalSourceOptionsResult> {
   requireGoalPoint(actor);
-  const scope = await goalSourceScope(actor, source);
-  const candidates = await accountsForScope(scope, source, product, departmentId, true);
-  const accounts = candidates.filter((a) => !a.unassigned);
-  const operators = [
-    ...new Set(
-      accounts.filter((a) => a.operator_ids?.length === 1).flatMap((a) => a.operator_ids ?? []),
-    ),
-  ];
-  const users = operators.length
-    ? ((await db.execute(
-        sql`SELECT du.user_id AS id,du.name FROM dingtalk_user du WHERE du.active=true AND ${oneOf(sql`du.user_id`, operators)} AND ${goalOwnerScope(actor)} AND ${departmentId ? sql`du.dept_ids->>0=${departmentId}` : sql`true`} ORDER BY du.name,du.user_id`,
-      )) as unknown as { id: string; name: string }[])
-    : [];
-  return {
-    accounts: accounts.map(({ id, name, operator_ids, products }) => ({
-      id,
-      name,
-      operator_ids,
-      ...(products ? { products } : {}),
-    })),
-    unassignedAccounts: candidates.filter((a) => a.unassigned).length,
-    unassignedOperators: accounts.filter((a) => a.operator_ids?.length !== 1).length,
-    users,
-    allowAll: scope.full && actor.scope === "all" && actor.delegatedIds === null,
+  const optionKey = cache ? JSON.stringify([source, product, departmentId]) : null;
+  if (cache && optionKey) {
+    const existing = cache.options.get(optionKey);
+    if (existing) return existing;
+  }
+  const load = async (): Promise<GoalSourceOptionsResult> => {
+    const scope = await cachedGoalSourceScope(actor, source, cache);
+    const candidates = await cachedAccountsForScope(
+      scope,
+      source,
+      product,
+      departmentId,
+      true,
+      cache,
+    );
+    const accounts = candidates.filter((a) => !a.unassigned);
+    const operators = [
+      ...new Set(
+        accounts.filter((a) => a.operator_ids?.length === 1).flatMap((a) => a.operator_ids ?? []),
+      ),
+    ];
+    const users = operators.length
+      ? ((await db.execute(
+          sql`SELECT du.user_id AS id,du.name FROM dingtalk_user du WHERE du.active=true AND ${oneOf(sql`du.user_id`, operators)} AND ${goalOwnerScope(actor)} AND ${departmentId ? sql`du.dept_ids->>0=${departmentId}` : sql`true`} ORDER BY du.name,du.user_id`,
+        )) as unknown as { id: string; name: string }[])
+      : [];
+    return {
+      accounts: accounts.map(({ id, name, operator_ids, products }) => ({
+        id,
+        name,
+        operator_ids,
+        ...(products ? { products } : {}),
+      })),
+      unassignedAccounts: candidates.filter((a) => a.unassigned).length,
+      unassignedOperators: accounts.filter((a) => a.operator_ids?.length !== 1).length,
+      users,
+      allowAll: scope.full && actor.scope === "all" && actor.delegatedIds === null,
+    };
   };
+  const pending = load();
+  if (cache && optionKey) cache.options.set(optionKey, pending);
+  return pending;
 }
 export async function validateGoalBinding(
   actor: GoalAccess,
@@ -186,11 +289,14 @@ export async function validateGoalBinding(
   departmentId: string | null = null,
   ownerIds: string[] = [],
   frozen = false,
+  cache?: GoalSourceCache,
 ) {
   if (binding.selection === "operators" && frozen) {
-    const scope = await goalSourceScope(actor, binding.source);
+    const scope = await cachedGoalSourceScope(actor, binding.source, cache);
     const available = new Set(
-      (await accountsForScope(scope, binding.source, binding.product)).map((a) => a.id),
+      (
+        await cachedAccountsForScope(scope, binding.source, binding.product, null, false, cache)
+      ).map((a) => a.id),
     );
     if (
       ownerIds.length !== 1 ||
@@ -203,7 +309,13 @@ export async function validateGoalBinding(
       fail("该指标为比率、均值或峰值，请明确选择一个主播统计");
     return;
   }
-  const options = await goalSourceOptions(actor, binding.source, binding.product, departmentId);
+  const options = await goalSourceOptions(
+    actor,
+    binding.source,
+    binding.product,
+    departmentId,
+    cache,
+  );
   const owners = new Set(options.users.map((u) => u.id));
   if (binding.selection === "operators" && ownerIds.some((id) => !owners.has(id)))
     fail("负责人不属于所选产品、部门的已归因运营范围，请重新选择", 403);
@@ -239,9 +351,17 @@ export async function operatorAccountIds(
   binding: GoalBinding,
   departmentId: string | null,
   ownerIds: string[],
+  cache?: GoalSourceCache,
 ) {
-  const scope = await goalSourceScope(actor, binding.source);
-  const accounts = await accountsForScope(scope, binding.source, binding.product, departmentId);
+  const scope = await cachedGoalSourceScope(actor, binding.source, cache);
+  const accounts = await cachedAccountsForScope(
+    scope,
+    binding.source,
+    binding.product,
+    departmentId,
+    false,
+    cache,
+  );
   return [
     ...new Set(
       accounts
@@ -549,17 +669,15 @@ async function resolveGoalSourceValue(
     if (!scope) return pending("forbidden", "无来源数据权限");
     const frozen =
       binding.selection === "operators" && goal.status !== "draft" && !!binding.account_snapshot_at;
-    const accountKey = JSON.stringify([
-      binding.source,
-      binding.product,
-      frozen ? null : goal.dept_id,
-    ]);
-    if (!accountCache.has(accountKey))
-      accountCache.set(
-        accountKey,
-        accountsForScope(scope, binding.source, binding.product, frozen ? null : goal.dept_id),
-      );
-    const visible = (await accountCache.get(accountKey)) ?? [];
+    const visible =
+      (await cachedAccountsForScope(
+        scope,
+        binding.source,
+        binding.product,
+        frozen ? null : goal.dept_id,
+        false,
+        { scope: scopeCache, accounts: accountCache, options: new Map() },
+      )) ?? [];
     const available = new Set(visible.map((a) => a.id));
     if (binding.selection === "all" && (!scope.full || (actor && actor.delegatedIds !== null)))
       return pending("forbidden", "需完整来源数据权限才能查看该全产品目标");
@@ -582,23 +700,17 @@ async function resolveGoalSourceValue(
           : binding.account_ids;
     if (binding.selection === "operators" && !ids.length)
       return pending("pending", "该运营在所选产品、部门下暂无可统计账号，请核对账号归属");
+    const selectedAccounts = visible.filter((a) => ids.includes(a.id));
     const value =
       binding.source === "douyin"
-        ? await douyinValue(
-            binding,
-            ids,
-            bounds.start,
-            to,
-            visible.filter((a) => ids.includes(a.id)),
-          )
-        : await buyuValue(
-            binding,
-            ids,
-            goal.period,
-            bounds.start,
-            to,
-            visible.filter((a) => ids.includes(a.id)),
-          );
+        ? await douyinValue(binding, ids, bounds.start, to, selectedAccounts)
+        : binding.source === "buyu"
+          ? await buyuValue(binding, ids, goal.period, bounds.start, to, selectedAccounts)
+          : binding.source === "editing"
+            ? await editingValue(binding, ids, bounds.start, to, selectedAccounts)
+            : binding.source === "ai_comic"
+              ? await aiComicValue(binding, ids, bounds.start, to, selectedAccounts)
+              : await recruitmentValue(binding, ids, bounds.start, to, selectedAccounts);
     const missingIds = new Set(value.missing_account_ids);
     const noRecordIds = new Set(value.no_record_account_ids);
     const source_result = {

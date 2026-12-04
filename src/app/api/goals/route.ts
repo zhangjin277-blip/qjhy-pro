@@ -7,12 +7,14 @@ import {
   mutateGoal,
   sourceOptions,
   previewGoal,
+  previewGoalsBatch,
   saveGoalMetrics,
   mutateGoalGroup,
   splitTeamGoals,
   personalTeamOptions,
   savePersonalGoals,
   publishTeamGoals,
+  publishTeamGoalGroup,
 } from "@/modules/goals/server";
 
 const headers = { "Cache-Control": "private, no-store" };
@@ -97,6 +99,20 @@ export async function POST(request: Request) {
       input.action === "publish-team"
     )
       return Response.json({ items: await publishTeamGoals(input) }, { headers });
+    if (
+      typeof input === "object" &&
+      input !== null &&
+      "action" in input &&
+      input.action === "publish-group"
+    )
+      return Response.json({ items: await publishTeamGoalGroup(input) }, { headers });
+    if (
+      typeof input === "object" &&
+      input !== null &&
+      "action" in input &&
+      input.action === "preview-batch"
+    )
+      return Response.json({ items: await previewGoalsBatch(input) }, { headers });
     if (
       typeof input === "object" &&
       input !== null &&

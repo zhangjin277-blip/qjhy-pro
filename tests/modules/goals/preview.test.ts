@@ -16,6 +16,11 @@ vi.mock("@/modules/permissions/server", () => ({
 vi.mock("@/modules/aliases/server", () => ({ getDeptAliasMap: vi.fn() }));
 vi.mock("@/db/client", () => ({ db: { select: m.select } }));
 vi.mock("@/modules/goals/sources", () => ({
+  createGoalSourceCache: () => ({
+    scope: new Map(),
+    accounts: new Map(),
+    options: new Map(),
+  }),
   validateGoalBinding: m.validate,
   resolveGoalSource: m.resolve,
 }));
@@ -82,6 +87,11 @@ describe("goal actual comparison previews", () => {
       definition.binding,
       "offline",
       ["u1"],
+      false,
+      expect.objectContaining({
+        scope: m.resolve.mock.calls[0]?.[2],
+        accounts: m.resolve.mock.calls[0]?.[3],
+      }),
     );
     for (const call of m.resolve.mock.calls) {
       expect(call[1]).toMatchObject({

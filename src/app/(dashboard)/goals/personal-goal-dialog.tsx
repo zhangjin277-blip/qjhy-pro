@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
   formatGoalValue as fmt,
+  GOAL_SOURCE_LABELS,
   SOURCE_PRODUCTS,
   BUYU_TOTAL_PRODUCT,
   BUYU_SOURCE_PRODUCTS,
@@ -75,7 +76,9 @@ export function PersonalGoalDialog({
   const [departmentId, setDepartmentId] = useState(
     seed?.dept_id ?? (!canAssignOthers ? departmentOptions[0]?.id : "") ?? "",
   );
-  const [ownerId, setOwnerId] = useState(seed?.owner_ids[0] ?? data.access.userId ?? "");
+  const [ownerId, setOwnerId] = useState(
+    seed?.owner_ids[0] ?? (canAssignOthers ? "" : (data.access.userId ?? "")),
+  );
   const [teamId, setTeamId] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -91,11 +94,14 @@ export function PersonalGoalDialog({
     projectBinding && project === "捕鱼"
       ? { ...projectBinding, product: buyuProduct }
       : projectBinding;
-  const source = useSourceOptions(editing ? null : binding, departmentId || null);
+  const source = useSourceOptions(
+    editing || !canAssignOthers ? null : binding,
+    departmentId || null,
+  );
   const ownerOptions = (source.data?.users ?? []).filter(
     (u) => canAssignOthers || u.id === data.access.userId,
   );
-  const ownerValid = editing || ownerOptions.some((u) => u.id === ownerId);
+  const ownerValid = editing || !canAssignOthers || ownerOptions.some((u) => u.id === ownerId);
   const key =
     project && ownerId && ownerValid
       ? JSON.stringify([
@@ -203,6 +209,8 @@ export function PersonalGoalDialog({
     if (locked) return setError("已发布的个人目标需要负责人或具有发布权限的管理人员调整");
     for (const metric of team.metrics) {
       if (accountMetric(metric)) {
+        if (!team.accounts.length)
+          return setError("该运营在所选团队下暂无可匹配账号，请先完善账号归属");
         const accountTargets = Object.fromEntries(
           team.accounts.map((account) => [account.id, Number(accountValueOf(metric, account.id))]),
         );
@@ -308,6 +316,9 @@ export function PersonalGoalDialog({
                 ...new Set([
                   ...SOURCE_PRODUCTS.douyin.map((p) => p.name),
                   "捕鱼",
+                  "剪辑",
+                  "商务招募",
+                  "招聘",
                   ...(first ? [first.project] : []),
                 ]),
               ].map((name) => (
@@ -415,10 +426,7 @@ export function PersonalGoalDialog({
           {team && (
             <>
               <div className={`${styles.metricNote} ${styles.full}`}>
-                <strong>
-                  指标来源：{team.source === "douyin" ? "抖音主播明细" : "捕鱼投流日志"} ·
-                  按运营归属自动匹配
-                </strong>
+                <strong>指标来源：{GOAL_SOURCE_LABELS[team.source]} · 按归属自动匹配</strong>
                 <details>
                   <summary>当前匹配 {team.accounts.length} 个账号 · 查看名单</summary>
                   <ul className={styles.missingAccounts}>
@@ -484,6 +492,15 @@ export function PersonalGoalDialog({
                   ) : (
                     <label>
                       {metric.metric} · 个人目标（{metric.unit}）
+                      {metric.unit === "元" &&
+                        valueOf(metric) !== "" &&
+                        Number.isFinite(Number(valueOf(metric))) &&
+                        Number(valueOf(metric)) >= 10000 && (
+                          <small className={styles.muted}>
+                            {" "}
+                            ≈ {Number((Number(valueOf(metric)) / 10000).toFixed(2))} 万
+                          </small>
+                        )}
                       <input
                         type="number"
                         min="0"
@@ -498,10 +515,20 @@ export function PersonalGoalDialog({
                           }))
                         }
                       />
-                      <span className={styles.muted}>
+                      <span
+                        className={
+                          valueOf(metric) !== "" &&
+                          Number(valueOf(metric)) > metric.available + 1e-8
+                            ? styles.warning
+                            : styles.muted
+                        }
+                      >
                         团队目标 {fmt(metric.target, metric.unit)} · 继承权重{" "}
                         {Number(metric.weight.toFixed(2))}%<br />
                         扣除其他运营后可分配 {fmt(metric.available, metric.unit)}
+                        {valueOf(metric) !== "" && Number(valueOf(metric)) > metric.available + 1e-8
+                          ? "（已超出可分配额度）"
+                          : ""}
                       </span>
                     </label>
                   )}
@@ -538,6 +565,11 @@ export function PersonalGoalDialog({
             该团队已有该运营的个人目标，请直接调整对应目标，避免重复关联。
           </p>
         )}
+        {copyConflict && (
+          <p className={styles.warning}>
+            当前周期与运营人员下已存在个人目标，请先切换目标周期或运营人员后再复制。
+          </p>
+        )}
         {legacyUnmatched && (
           <p className={styles.warning}>
             原个人目标中有指标不属于所选团队，请选择包含原有全部指标的团队。
@@ -554,7 +586,15 @@ export function PersonalGoalDialog({
           </button>
           <button
             className={styles.primary}
-            disabled={busy || !team || !!locked || loading || !!legacyConflict || !!legacyUnmatched}
+            disabled={
+              busy ||
+              !team ||
+              !!locked ||
+              loading ||
+              !!legacyConflict ||
+              !!legacyUnmatched ||
+              !!copyConflict
+            }
             onClick={() => void submit()}
           >
             {busy ? "正在保存…" : editing ? "保存调整" : "提交个人目标"}

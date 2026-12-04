@@ -21,7 +21,7 @@ const qualificationSchema = z
   .strict();
 export const bindingSchema = z
   .object({
-    source: z.enum(["douyin", "buyu"]),
+    source: z.enum(["douyin", "buyu", "editing", "ai_comic", "recruitment"]),
     product: z.string().min(1).max(150),
     field: z.string().min(1).max(150),
     selection: z.enum(["all", "accounts", "operators"]),
@@ -115,12 +115,21 @@ export const definitionSchema = z
     if (v.confirmed && (!v.definition || !v.owner_ids.length || v.owner_labels.length))
       ctx.addIssue({ code: "custom", message: "请绑定全部负责人并填写统计口径后再确认" });
   });
+const optionalReason = (fallback: string) =>
+  z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .transform((value) => (value && value.length > 0 ? value : fallback));
+
 export const mutationSchema = z.discriminatedUnion("action", [
   z
     .object({
       action: z.literal("create"),
       definition: definitionSchema,
-      reason: z.string().trim().min(1).max(500),
+      publish: z.boolean().optional(),
+      reason: optionalReason("新建目标"),
     })
     .strict(),
   z
@@ -140,12 +149,20 @@ export const mutationSchema = z.discriminatedUnion("action", [
       actual: nullableNumber,
       as_of: z.string().nullable(),
       evidence: z.string().trim().max(2000),
-      reason: z.string().trim().min(1).max(500),
+      reason: optionalReason("填报进度"),
     })
     .strict(),
   z
     .object({
-      action: z.enum(["publish", "close", "reopen", "delete", "refresh-accounts"]),
+      action: z.literal("publish"),
+      id: z.string().uuid(),
+      version: z.number().int().positive(),
+      reason: optionalReason("发布目标"),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.enum(["close", "reopen", "delete", "refresh-accounts"]),
       id: z.string().uuid(),
       version: z.number().int().positive(),
       reason: z.string().trim().min(1).max(500),
@@ -173,7 +190,8 @@ export const metricBatchSchema = z
       .object({ id: z.string().uuid(), version: z.number().int().positive() })
       .strict()
       .nullable(),
-    reason: z.string().trim().min(1).max(500),
+    publish: z.boolean().optional(),
+    reason: optionalReason("保存目标指标"),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -222,7 +240,23 @@ export const publishTeamSchema = z
     action: z.literal("publish-team"),
     goal: goalRefSchema,
     children: z.array(goalRefSchema).max(500),
-    reason: z.string().trim().min(1).max(500),
+    reason: optionalReason("发布目标"),
+  })
+  .strict();
+export const publishGroupSchema = z
+  .object({
+    action: z.literal("publish-group"),
+    goals: z.array(goalRefSchema).min(1).max(100),
+    children: z.array(goalRefSchema).max(500),
+    include_children: z.boolean().optional().default(true),
+    reason: optionalReason("整组发布目标"),
+  })
+  .strict();
+export const previewBatchSchema = z
+  .object({
+    action: z.literal("preview-batch"),
+    definitions: z.array(definitionSchema).min(1).max(100),
+    mode: z.enum(["current", "comparison", "previous"]).optional(),
   })
   .strict();
 export const personalTeamQuerySchema = z
@@ -255,7 +289,7 @@ export const personalGoalsSchema = z
       )
       .min(1)
       .max(20),
-    reason: z.string().trim().min(1).max(500),
+    reason: optionalReason("填报个人目标"),
   })
   .strict();
 export const splitGoalSchema = z
@@ -287,7 +321,7 @@ export const splitGoalSchema = z
       )
       .min(1)
       .max(50),
-    reason: z.string().trim().min(1).max(500),
+    reason: optionalReason("拆分团队目标"),
   })
   .strict();
 export const goalGroupSchema = z.discriminatedUnion("action", [

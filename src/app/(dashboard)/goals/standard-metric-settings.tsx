@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   BUYU_SOURCE_PRODUCTS,
   BUYU_TOTAL_PRODUCT,
@@ -8,6 +9,11 @@ import {
   type GoalDefinition,
 } from "@/modules/goals";
 import styles from "./goals.module.css";
+
+function formatWanHint(amount: number | null | undefined) {
+  if (amount == null || !Number.isFinite(amount) || amount < 10000) return "";
+  return `≈ ${Number((amount / 10000).toFixed(2))} 万`;
+}
 
 export function StandardMetricSettings({
   value,
@@ -18,9 +24,23 @@ export function StandardMetricSettings({
   quarters: Goal[];
   onChange: (value: GoalDefinition) => void;
 }) {
+  const [rawInputs, setRawInputs] = useState<Record<string, string>>({});
   const binding = value.binding;
   if (!binding?.field) return null;
   const qualification = binding.qualification;
+  const readInput = (key: string, fallback: number | undefined) =>
+    key in rawInputs ? rawInputs[key] : (fallback ?? "");
+  const clearInput = (key: string) =>
+    setRawInputs((current) => {
+      if (!(key in current)) return current;
+      return Object.fromEntries(Object.entries(current).filter(([entryKey]) => entryKey !== key));
+    });
+  const handleNumberInput = (key: string, raw: string, apply: (num: number) => void) => {
+    setRawInputs((current) => ({ ...current, [key]: raw }));
+    if (raw.trim() === "") return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) apply(parsed);
+  };
   return (
     <fieldset className={`${styles.full} ${styles.metricSettings}`}>
       <legend>{value.metric} · 详细设置</legend>
@@ -91,51 +111,60 @@ export function StandardMetricSettings({
                       min="0"
                       step="any"
                       disabled={!!value.team_parent_id}
-                      value={condition?.roi ?? ""}
+                      value={readInput(`${product.id}:roi`, condition?.roi)}
+                      onBlur={() => clearInput(`${product.id}:roi`)}
                       onChange={(e) =>
-                        onChange({
-                          ...value,
-                          confirmed: false,
-                          binding: {
-                            ...binding,
-                            qualification: null,
-                            qualification_by_product: {
-                              ...binding.qualification_by_product,
-                              [product.id]: {
-                                roi: Number(e.target.value),
-                                min_cost: condition?.min_cost ?? 0,
+                        handleNumberInput(`${product.id}:roi`, e.target.value, (roi) =>
+                          onChange({
+                            ...value,
+                            confirmed: false,
+                            binding: {
+                              ...binding,
+                              qualification: null,
+                              qualification_by_product: {
+                                ...binding.qualification_by_product,
+                                [product.id]: {
+                                  roi,
+                                  min_cost: condition?.min_cost ?? 0,
+                                },
                               },
                             },
-                          },
-                        })
+                          }),
+                        )
                       }
                     />
                   </label>
                   <label>
-                    月消耗 ≥（元）
+                    月消耗 ≥（元）{" "}
+                    {formatWanHint(condition?.min_cost) && (
+                      <small className={styles.muted}>{formatWanHint(condition?.min_cost)}</small>
+                    )}
                     <input
                       aria-label={`${product.name}达标最低消耗`}
                       type="number"
                       min="0"
                       step="any"
                       disabled={!!value.team_parent_id}
-                      value={condition?.min_cost ?? ""}
+                      value={readInput(`${product.id}:min_cost`, condition?.min_cost)}
+                      onBlur={() => clearInput(`${product.id}:min_cost`)}
                       onChange={(e) =>
-                        onChange({
-                          ...value,
-                          confirmed: false,
-                          binding: {
-                            ...binding,
-                            qualification: null,
-                            qualification_by_product: {
-                              ...binding.qualification_by_product,
-                              [product.id]: {
-                                roi: condition?.roi ?? 0,
-                                min_cost: Number(e.target.value),
+                        handleNumberInput(`${product.id}:min_cost`, e.target.value, (min_cost) =>
+                          onChange({
+                            ...value,
+                            confirmed: false,
+                            binding: {
+                              ...binding,
+                              qualification: null,
+                              qualification_by_product: {
+                                ...binding.qualification_by_product,
+                                [product.id]: {
+                                  roi: condition?.roi ?? 0,
+                                  min_cost,
+                                },
                               },
                             },
-                          },
-                        })
+                          }),
+                        )
                       }
                     />
                   </label>
@@ -154,37 +183,46 @@ export function StandardMetricSettings({
                 type="number"
                 min="0"
                 step="any"
-                value={qualification.roi}
+                value={readInput("single:roi", qualification.roi)}
+                onBlur={() => clearInput("single:roi")}
                 onChange={(e) =>
-                  onChange({
-                    ...value,
-                    binding: {
-                      ...binding,
-                      qualification: { ...qualification, roi: Number(e.target.value) },
-                    },
-                    confirmed: false,
-                  })
+                  handleNumberInput("single:roi", e.target.value, (roi) =>
+                    onChange({
+                      ...value,
+                      binding: {
+                        ...binding,
+                        qualification: { ...qualification, roi },
+                      },
+                      confirmed: false,
+                    }),
+                  )
                 }
               />
             </label>
             <label>
-              达标 · 月消耗 ≥（元）
+              达标 · 月消耗 ≥（元）{" "}
+              {formatWanHint(qualification.min_cost) && (
+                <small className={styles.muted}>{formatWanHint(qualification.min_cost)}</small>
+              )}
               <input
                 aria-label={`达标最低消耗·${value.metric}`}
                 disabled={!!value.team_parent_id}
                 type="number"
                 min="0"
                 step="any"
-                value={qualification.min_cost}
+                value={readInput("single:min_cost", qualification.min_cost)}
+                onBlur={() => clearInput("single:min_cost")}
                 onChange={(e) =>
-                  onChange({
-                    ...value,
-                    binding: {
-                      ...binding,
-                      qualification: { ...qualification, min_cost: Number(e.target.value) },
-                    },
-                    confirmed: false,
-                  })
+                  handleNumberInput("single:min_cost", e.target.value, (min_cost) =>
+                    onChange({
+                      ...value,
+                      binding: {
+                        ...binding,
+                        qualification: { ...qualification, min_cost },
+                      },
+                      confirmed: false,
+                    }),
+                  )
                 }
               />
             </label>

@@ -190,8 +190,54 @@ export const ROLE_DEFAULTS_SEED: {
   description: string;
 }[] = POSITION_BASE.flatMap((row) =>
   MODULE_KEYS.map((module) => {
-    if (module === "goals") return { position: row.position, module, scope: "none" as const, points: [], description: "目标管理默认关闭，请单独授权" };
+    if (module === "goals")
+      return {
+        position: row.position,
+        module,
+        scope: "none" as const,
+        points: [],
+        description: "目标管理默认关闭，请单独授权",
+      };
     const isBoss = row.position === "总监" || row.position === "老板";
+    if (module === "recruit_v2") {
+      const isBusiness = row.position === "商务" || row.position === "线上商务";
+      const isOperator = row.position === "运营";
+      return {
+        position: row.position,
+        module,
+        scope:
+          isBoss || isOperator
+            ? ("all" as const)
+            : isBusiness
+              ? ("self" as const)
+              : ("none" as const),
+        points: isBoss
+          ? [
+              "candidate_create",
+              "video_review",
+              "claim_apply",
+              "claim_assign",
+              "training_manage",
+              "course_config",
+              "game_account_request",
+              "game_account_issue",
+              "live_review",
+              "candidate_terminate",
+            ]
+          : isBusiness
+            ? ["candidate_create"]
+            : isOperator
+              ? ["claim_apply", "training_manage", "game_account_request", "live_review"]
+              : [],
+        description: isBoss
+          ? "新版商务招募全流程管理"
+          : isBusiness
+            ? "新建主播线索并上传试播视频"
+            : isOperator
+              ? "申请领用、培训勾选、游戏账号申请与开播复评"
+              : "默认无权限",
+      };
+    }
     if (module === "business_recruitment") {
       const isBusiness = row.position === "商务" || row.position === "线上商务";
       const isOperator = row.position === "运营";
@@ -220,7 +266,13 @@ export const ROLE_DEFAULTS_SEED: {
       };
     }
     if (module === "attendance") {
-      return { position: row.position, module, scope: "self" as const, points: ["approval"], description: "全员查看本人考勤，部门负责人查看负责部门，超级管理员完整管理" };
+      return {
+        position: row.position,
+        module,
+        scope: "self" as const,
+        points: ["approval"],
+        description: "全员查看本人考勤，部门负责人查看负责部门，超级管理员完整管理",
+      };
     }
     if (module === "courses") {
       return {

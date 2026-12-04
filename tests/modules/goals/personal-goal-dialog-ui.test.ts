@@ -104,8 +104,8 @@ describe("personal goal filing by an ordinary operator", () => {
     expect(document.querySelector('input[type="number"]')).not.toBeNull();
     expect(document.body.textContent).toContain("小手柄流水");
     expect(document.querySelector('[aria-label="目标类型"]')).toBeNull();
-    expect(fetch).toHaveBeenCalledTimes(2);
-    const teamQuery = new URL(fetch.mock.calls[1]?.[0], "http://localhost").searchParams;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const teamQuery = new URL(fetch.mock.calls[0]?.[0], "http://localhost").searchParams;
     expect(Object.fromEntries(teamQuery)).toMatchObject({
       "personal-teams": "1",
       period: "2026-10",

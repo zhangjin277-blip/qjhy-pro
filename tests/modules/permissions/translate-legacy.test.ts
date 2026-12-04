@@ -53,6 +53,7 @@ describe("translateLegacyPoints（0054 迁移翻译规则）", () => {
       recording: ["task_manage", "file_delete"],
       people_performance: [],
       business_recruitment: ["candidate_edit", "operation_review", "signing_manage"],
+      recruit_v2: [],
       courses: [],
     });
   });
@@ -97,8 +98,8 @@ describe("translateLegacyPoints（0054 迁移翻译规则）", () => {
     }
   });
 
-  it("注册表总点数 = 64（含新增模块与工作台独立权限）", () => {
+  it("注册表总点数 = 74（含新版商务招募与工作台独立权限）", () => {
     const total = Object.values(MODULE_POINTS).reduce((s, pts) => s + pts.length, 0);
-    expect(total).toBe(64);
+    expect(total).toBe(74);
   });
 });

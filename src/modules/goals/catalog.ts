@@ -1,6 +1,23 @@
 import { ALL_COLUMNS, ALL_GROUPS } from "@/modules/anchors";
 import { BUYU_REPORT_COLUMNS, BUYU_PERCENT_COLUMNS, BUYU_MONEY_COLUMNS } from "@/modules/buyu";
 import { DOUYIN_METRIC_META } from "./douyin-meta";
+import type { GoalSource } from "./types";
+
+export const GOAL_SOURCES: readonly GoalSource[] = [
+  "douyin",
+  "buyu",
+  "editing",
+  "ai_comic",
+  "recruitment",
+] as const;
+
+export const GOAL_SOURCE_LABELS: Record<GoalSource, string> = {
+  douyin: "抖音 · 主播明细",
+  buyu: "捕鱼 · 投流日志",
+  editing: "剪辑 · 剪辑工作台",
+  ai_comic: "AIGC · 漫剧与官号视频",
+  recruitment: "商务 / 招聘中心",
+};
 
 export interface GoalMetricOption {
   key: string;
@@ -103,10 +120,164 @@ BUYU_GOAL_METRICS.push({
   direction: "gte",
   note: "按选定产品的月汇总实时净ROI及最低消耗判断；账号去重，不含外部账号，未知ROI单列",
 });
-export function goalMetrics(source: "douyin" | "buyu") {
-  return source === "douyin" ? DOUYIN_GOAL_METRICS : BUYU_GOAL_METRICS;
+export const EDITING_GOAL_GROUPS = ["剪辑产出", "效率与质量"];
+export const EDITING_GOAL_METRICS: GoalMetricOption[] = [
+  {
+    key: "edited_count",
+    label: "有效发片数",
+    group: "剪辑产出",
+    unit: "条",
+    kind: "count",
+    selectable: true,
+    direction: "gte",
+    note: "来自剪辑工作台；按交片日（edited_uploaded_at）统计，排除已删除与不合格任务",
+  },
+  {
+    key: "edited_daily_avg",
+    label: "工作日日均发片",
+    group: "效率与质量",
+    unit: "条/天",
+    kind: "sum",
+    selectable: true,
+    direction: "gte",
+    note: "当期有效发片数 ÷ 考勤出勤天数（无考勤记录时按交片活跃天数折算）",
+  },
+  {
+    key: "published_count",
+    label: "已发布成片数",
+    group: "剪辑产出",
+    unit: "条",
+    kind: "count",
+    selectable: true,
+    direction: "gte",
+    note: "来自剪辑工作台；按发布日统计状态为已发布且未不合格的成片条数",
+  },
+  {
+    key: "disqualified_rate",
+    label: "不合格率",
+    group: "效率与质量",
+    unit: "%",
+    kind: "ratio",
+    selectable: true,
+    direction: "lte",
+    note: "当期标记不合格的任务数 ÷ 当期总交片数 × 100%",
+  },
+];
+
+export const AI_COMIC_GOAL_GROUPS = ["内容产出", "播放与互动"];
+export const AI_COMIC_GOAL_METRICS: GoalMetricOption[] = [
+  {
+    key: "publish_count",
+    label: "发布条数",
+    group: "内容产出",
+    unit: "条",
+    kind: "count",
+    selectable: true,
+    direction: "gte",
+    note: "来自多平台漫剧及造化官号视频快照；按作品发布时间统计当期去重作品数",
+  },
+  {
+    key: "total_views",
+    label: "总播放量",
+    group: "播放与互动",
+    unit: "次",
+    kind: "sum",
+    selectable: true,
+    direction: "gte",
+    note: "当期发布作品的最新快照播放量累计",
+  },
+  {
+    key: "avg_views",
+    label: "篇均播放量",
+    group: "播放与互动",
+    unit: "次",
+    kind: "sum",
+    selectable: true,
+    direction: "gte",
+    note: "当期发布作品的总播放量 ÷ 发布条数",
+  },
+  {
+    key: "total_likes",
+    label: "总点赞量",
+    group: "播放与互动",
+    unit: "次",
+    kind: "sum",
+    selectable: true,
+    direction: "gte",
+    note: "当期发布作品的最新快照点赞量累计",
+  },
+  {
+    key: "total_interactions",
+    label: "总互动量",
+    group: "播放与互动",
+    unit: "次",
+    kind: "sum",
+    selectable: true,
+    direction: "gte",
+    note: "当期发布作品的点赞 + 评论 + 转发累计",
+  },
+];
+
+export const RECRUITMENT_GOAL_GROUPS = ["招募结果", "过程与转化"];
+export const RECRUITMENT_GOAL_METRICS: GoalMetricOption[] = [
+  {
+    key: "signed_count",
+    label: "签约 / 入职人数",
+    group: "招募结果",
+    unit: "人",
+    kind: "count",
+    selectable: true,
+    direction: "gte",
+    note: "商务招募按签约入职日期统计已签约/已开播主播；招聘中心按实际入职日期统计已入职/试播通过人数",
+  },
+  {
+    key: "live_count",
+    label: "开播 / 试播通过人数",
+    group: "招募结果",
+    unit: "人",
+    kind: "count",
+    selectable: true,
+    direction: "gte",
+    note: "商务招募按首播日期统计已开播主播；招聘中心按试播日期统计试播通过人数",
+  },
+  {
+    key: "live_rate",
+    label: "入会开播率 / 试播通过率",
+    group: "过程与转化",
+    unit: "%",
+    kind: "ratio",
+    selectable: true,
+    direction: "gte",
+    note: "当期签约/入职人员中已开播（或试播通过）的占比",
+  },
+  {
+    key: "candidate_count",
+    label: "新增建档 / 邀约人数",
+    group: "过程与转化",
+    unit: "人",
+    kind: "count",
+    selectable: true,
+    direction: "gte",
+    note: "商务招募按建档时间统计新增候选人；招聘中心按邀约日期统计邀约人数",
+  },
+];
+
+export function goalGroups(source: GoalSource): string[] {
+  if (source === "douyin") return DOUYIN_GOAL_GROUPS;
+  if (source === "buyu") return BUYU_GOAL_GROUPS;
+  if (source === "editing") return EDITING_GOAL_GROUPS;
+  if (source === "ai_comic") return AI_COMIC_GOAL_GROUPS;
+  return RECRUITMENT_GOAL_GROUPS;
 }
-export function metricOption(source: "douyin" | "buyu", key: string) {
+
+export function goalMetrics(source: GoalSource) {
+  if (source === "douyin") return DOUYIN_GOAL_METRICS;
+  if (source === "buyu") return BUYU_GOAL_METRICS;
+  if (source === "editing") return EDITING_GOAL_METRICS;
+  if (source === "ai_comic") return AI_COMIC_GOAL_METRICS;
+  return RECRUITMENT_GOAL_METRICS;
+}
+export function metricOption(source: GoalSource, key: string) {
   return goalMetrics(source).find((m) => m.key === key);
 }
 /** Virtual goal scope only; stored crawler dataset IDs remain unchanged. */
@@ -123,18 +294,40 @@ export function buyuProductIds(product: string): string[] {
       ? [product]
       : [];
 }
-export const SOURCE_PRODUCTS = {
+export const SOURCE_PRODUCTS: Record<GoalSource, readonly { id: string; name: string }[]> = {
   douyin: [
     { id: "ddz", name: "斗地主" },
     { id: "three", name: "三冰" },
     { id: "zhaohua", name: "造化" },
   ],
   buyu: [{ id: BUYU_TOTAL_PRODUCT, name: "总盘（3D / UE4 / URP）" }, ...BUYU_SOURCE_PRODUCTS],
+  editing: [
+    { id: "editing_all", name: "全部剪辑" },
+    { id: "editing_buyu", name: "捕鱼系" },
+    { id: "editing_ddz", name: "斗地主" },
+    { id: "editing_other", name: "其他产品" },
+  ],
+  ai_comic: [
+    { id: "ai_comic_all", name: "全平台汇总" },
+    { id: "bilibili", name: "B站漫剧" },
+    { id: "kuaishou", name: "快手漫剧" },
+    { id: "wechat", name: "视频号漫剧" },
+    { id: "xiaohongshu", name: "小红书漫剧" },
+    { id: "zhaohua_official", name: "造化官号（抖音）" },
+  ],
+  recruitment: [
+    { id: "business_anchor", name: "商务主播招募" },
+    { id: "hr_recruitment", name: "招聘中心（入职/试播）" },
+  ],
 };
 
 /** Monthly allocation is meaningful only for additive measures. */
-export function isAdditiveMetric(source: "douyin" | "buyu", field: string): boolean {
-  return source === "douyin"
-    ? DOUYIN_METRIC_META[field]?.additive === true || computed.has(field)
-    : ["消耗", "新增", "自然量新增"].includes(field);
+export function isAdditiveMetric(source: GoalSource, field: string): boolean {
+  if (source === "douyin")
+    return DOUYIN_METRIC_META[field]?.additive === true || computed.has(field);
+  if (source === "buyu") return ["消耗", "新增", "自然量新增"].includes(field);
+  if (source === "editing") return ["edited_count", "published_count"].includes(field);
+  if (source === "ai_comic")
+    return ["publish_count", "total_views", "total_likes", "total_interactions"].includes(field);
+  return ["signed_count", "live_count", "candidate_count"].includes(field);
 }

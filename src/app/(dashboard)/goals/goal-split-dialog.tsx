@@ -61,33 +61,44 @@ export function GoalSplitDialog({
     const jobs = (options.data?.users ?? []).flatMap((user) =>
       goals.map((goal) => ({ user, goal })),
     );
-    for (let i = 0; i < jobs.length && !controller.signal.aborted; i += 4) {
-      const entries = await Promise.all(
-        jobs.slice(i, i + 4).map(async ({ user, goal }) => {
-          const key = `${user.id}:${goal.id}`;
-          try {
-            const response = await fetch("/api/goals", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              signal: controller.signal,
-              body: JSON.stringify({
-                action: "preview",
-                mode: "previous",
-                definition: personalDefinition(goal, user.id, 0, first.id),
-              }),
-            });
-            const json = await response.json();
-            if (!response.ok) throw new Error(json.error || "读取失败");
-            return [key, { goal: json.item as Goal }] as const;
-          } catch (error) {
-            return [key, { error: error instanceof Error ? error.message : "读取失败" }] as const;
-          }
-        }),
-      );
-      if (!controller.signal.aborted)
-        setPreview((current) => ({ ...current, ...Object.fromEntries(entries) }));
+    if (!jobs.length) {
+      setPreviewLoading(false);
+      return;
     }
-    if (!controller.signal.aborted) setPreviewLoading(false);
+    try {
+      const response = await fetch("/api/goals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          action: "preview-batch",
+          mode: "previous",
+          definitions: jobs.map(({ user, goal }) => personalDefinition(goal, user.id, 0, first.id)),
+        }),
+      });
+      const json = await response.json();
+      if (!response.ok) throw new Error(json.error || "读取失败");
+      const items = Array.isArray(json.items) ? (json.items as (Goal | { error: string })[]) : [];
+      const entries = jobs.map(({ user, goal }, index) => {
+        const key = `${user.id}:${goal.id}`;
+        const item = items[index];
+        if (!item) return [key, { error: "读取失败" }] as const;
+        if ("error" in item) return [key, { error: item.error }] as const;
+        return [key, { goal: item }] as const;
+      });
+      if (!controller.signal.aborted) setPreview(Object.fromEntries(entries));
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const msg = error instanceof Error ? error.message : "读取失败";
+        setPreview(
+          Object.fromEntries(
+            jobs.map(({ user, goal }) => [`${user.id}:${goal.id}`, { error: msg }]),
+          ),
+        );
+      }
+    } finally {
+      if (!controller.signal.aborted) setPreviewLoading(false);
+    }
   }
   const ids = new Set(goals.map((g) => g.id));
   const existing = allItems.filter(
@@ -153,30 +164,91 @@ export function GoalSplitDialog({
     if (!selected.includes(id) && goals.some(accountTargetMetric))
       setExpanded((items) => (items.includes(id) ? items : [...items, id]));
   }
+  const userName = (id: string) => options.data?.users.find((u) => u.id === id)?.name ?? id;
+  function selectPerson(id: string) {
+    setSelected((items) => (items.includes(id) ? items : [...items, id]));
+  }
+  function fillRemainingEvenly() {
+    if (!selected.length) return;
+    const nextTargets = { ...targets };
+    for (const g of goals) {
+      if (accountTargetMetric(g) || g.target === null) continue;
+      const otherAssigned = existingFor(g) - editedExistingFor(g);
+      const pool = Math.max(0, g.target - otherAssigned);
+      if (g.kind === "count") {
+        const base = Math.floor(pool / selected.length);
+        const rem = Math.round(pool - base * selected.length);
+        selected.forEach((id, idx) => {
+          nextTargets[`${id}:${g.id}`] = String(idx === selected.length - 1 ? base + rem : base);
+        });
+      } else {
+        const base = Math.floor((pool / selected.length) * 100) / 100;
+        selected.forEach((id, idx) => {
+          const val =
+            idx === selected.length - 1
+              ? Math.max(0, Number((pool - base * idx).toFixed(2)))
+              : base;
+          nextTargets[`${id}:${g.id}`] = String(val);
+        });
+      }
+    }
+    setTargets(nextTargets);
+  }
+  function fillEmptyWithZero() {
+    if (!selected.length) return;
+    const nextTargets = { ...targets };
+    const nextAccountTargets = { ...accountTargets };
+    for (const id of selected) {
+      const isAssigned = assigned.has(id);
+      for (const g of goals) {
+        if (accountTargetMetric(g)) {
+          for (const account of accountsFor(id)) {
+            const key = accountTargetKey(id, g.id, account.id);
+            const cur =
+              nextAccountTargets[key] ??
+              (isAssigned && existingAccountTarget(id, g, account.id) !== null
+                ? String(existingAccountTarget(id, g, account.id))
+                : "");
+            if (cur === "") nextAccountTargets[key] = "0";
+          }
+        } else {
+          const key = `${id}:${g.id}`;
+          const cur =
+            nextTargets[key] ??
+            (isAssigned && existingTarget(id, g) !== null ? String(existingTarget(id, g)) : "");
+          if (cur === "") nextTargets[key] = "0";
+        }
+      }
+    }
+    setTargets(nextTargets);
+    setAccountTargets(nextAccountTargets);
+  }
   async function submit() {
     setError("");
     if (!selected.length) return setError("请至少选择一位运营");
-    if (!reason.trim()) return setError("请填写拆分原因");
+    const finalReason = reason.trim() || "拆分团队目标";
     for (const id of selected) {
+      const name = userName(id);
       const isAssigned = assigned.has(id);
       for (const goal of goals) {
         if (accountTargetMetric(goal)) {
           const accounts = accountsFor(id);
-          if (!accounts.length) return setError(`${id}：该运营暂无可匹配账号`);
-          if (
-            accounts.some((account) => {
-              const key = accountTargetKey(id, goal.id, account.id);
-              const value =
-                accountTargets[key] ??
-                (isAssigned && existingAccountTarget(id, goal, account.id) !== null
-                  ? String(existingAccountTarget(id, goal, account.id))
-                  : undefined);
-              return value === undefined || value === "";
-            })
-          )
-            return setError(`请为${id}的每个账号填写${goal.metric}目标值，暂不承担的账号可填0`);
+          if (!accounts.length) return setError(`${name}：该运营暂无可匹配账号`);
+          for (const account of accounts) {
+            const key = accountTargetKey(id, goal.id, account.id);
+            const raw =
+              accountTargets[key] ??
+              (isAssigned && existingAccountTarget(id, goal, account.id) !== null
+                ? String(existingAccountTarget(id, goal, account.id))
+                : undefined);
+            const val = Number(raw);
+            if (raw === undefined || raw === "" || !Number.isFinite(val) || val < 0 || val > 1e12)
+              return setError(
+                `请为 ${name} 的账号「${account.name}」填写有效的 ${goal.metric} 目标值（非负数，暂不承担可填 0）`,
+              );
+          }
           if (!Number.isFinite(accountTargetSum(id, goal)) || accountTargetSum(id, goal) > 1e12)
-            return setError(`${id}：账号目标合计须为有效的非负数`);
+            return setError(`${name}：账号目标合计须为有效的非负数`);
         } else {
           const raw =
             targets[`${id}:${goal.id}`] ??
@@ -192,7 +264,9 @@ export function GoalSplitDialog({
             value > 1e12 ||
             (goal.kind === "count" && !Number.isInteger(value))
           )
-            return setError("请为每位运营填写有效的全部指标目标值，人数、账号数须为整数");
+            return setError(
+              `请为 ${name} 填写有效的 ${goal.metric} 目标值（人数/账号数须为整数，暂不承担可填 0）`,
+            );
         }
       }
     }
@@ -222,7 +296,7 @@ export function GoalSplitDialog({
               ...(accountTargetMetric(g) ? { account_targets: accountTargetMap(id, g) } : {}),
             })),
           })),
-          reason,
+          reason: finalReason,
         }),
       });
       const json = await response.json();
@@ -263,7 +337,8 @@ export function GoalSplitDialog({
               const over = g.target !== null && totalFor(g) > g.target + 1e-8;
               const percent = (value: number) =>
                 g.target ? Math.max(0, Math.min(100, (value / g.target) * 100)) : 0;
-              const used = percent(existingFor(g));
+              const retainedExisting = Math.max(0, existingFor(g) - editedExistingFor(g));
+              const used = percent(retainedExisting);
               return (
                 <article
                   key={g.id}
@@ -280,8 +355,8 @@ export function GoalSplitDialog({
                   </div>
                   <dl className={styles.splitMetricNumbers}>
                     <div>
-                      <dt>已分配</dt>
-                      <dd>{fmt(existingFor(g), g.unit)}</dd>
+                      <dt>{editedExistingFor(g) > 0 ? "其他已分配" : "已分配"}</dt>
+                      <dd>{fmt(retainedExisting, g.unit)}</dd>
                     </div>
                     <div>
                       <dt>本次分配</dt>
@@ -322,14 +397,34 @@ export function GoalSplitDialog({
                 <button
                   type="button"
                   className={styles.link}
+                  disabled={busy || !selected.length || goals.every(accountTargetMetric)}
+                  onClick={fillRemainingEvenly}
+                >
+                  剩余额度均分
+                </button>
+                <button
+                  type="button"
+                  className={styles.link}
+                  disabled={busy || !selected.length}
+                  onClick={fillEmptyWithZero}
+                >
+                  空项补 0
+                </button>
+                <button
+                  type="button"
+                  className={styles.link}
                   disabled={busy || !availableUsers.length}
-                  onClick={() =>
-                    setSelected((items) => {
-                      return allSelected
-                        ? items.filter((id) => !availableUsers.some((u) => u.id === id))
-                        : [...new Set([...items, ...availableUsers.map((u) => u.id)])];
-                    })
-                  }
+                  onClick={() => {
+                    const nextIds = availableUsers.map((u) => u.id);
+                    setSelected((items) =>
+                      allSelected
+                        ? items.filter((id) => !nextIds.includes(id))
+                        : [...new Set([...items, ...nextIds])],
+                    );
+                    if (!allSelected && goals.some(accountTargetMetric)) {
+                      setExpanded((items) => [...new Set([...items, ...nextIds])]);
+                    }
+                  }}
                 >
                   {allSelected ? "取消全选" : "选择全部待分配"}
                 </button>
@@ -407,67 +502,77 @@ export function GoalSplitDialog({
                               {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                             </button>
                           </td>
-                          {goals.map((g) => (
-                            <td key={g.id}>
-                              <div className={styles.splitTargetCell}>
-                                {isSelected ? (
-                                  <input
-                                    className={styles.splitTargetInput}
-                                    type="number"
-                                    min="0"
-                                    max={1e12}
-                                    step={g.kind === "count" ? "1" : "any"}
-                                    aria-label={`${user.name}·${g.metric}目标值`}
-                                    disabled={busy}
-                                    value={
-                                      targets[`${user.id}:${g.id}`] ??
-                                      (isAssigned ? String(existingTarget(user.id, g) ?? "") : "")
-                                    }
-                                    onChange={(e) =>
-                                      setTargets((current) => ({
-                                        ...current,
-                                        [`${user.id}:${g.id}`]: e.target.value,
-                                      }))
-                                    }
-                                  />
-                                ) : isAssigned ? (
-                                  <span className={styles.splitExistingValue}>
-                                    {fmt(existingTarget(user.id, g), g.unit)}
-                                  </span>
-                                ) : accountTargetMetric(g) ? (
-                                  <span className={styles.splitAccountTargetSummary}>
-                                    按账号合计 {fmt(accountTargetSum(user.id, g), g.unit)}
-                                  </span>
-                                ) : (
-                                  <input
-                                    className={styles.splitTargetInput}
-                                    type="number"
-                                    min="0"
-                                    max={1e12}
-                                    step={g.kind === "count" ? "1" : "any"}
-                                    aria-label={`${user.name}·${g.metric}目标值`}
-                                    placeholder={isSelected ? "填写目标值" : "选中后填写"}
-                                    disabled={!isSelected || busy}
-                                    value={targets[`${user.id}:${g.id}`] ?? ""}
-                                    onChange={(e) =>
-                                      setTargets((current) => ({
-                                        ...current,
-                                        [`${user.id}:${g.id}`]: e.target.value,
-                                      }))
-                                    }
-                                  />
-                                )}
-                                {previewKey === contextKey && (
-                                  <div className={styles.splitHistory} role="status">
-                                    <PreviousActual
-                                      result={preview[`${user.id}:${g.id}`]}
-                                      label={previousLabel}
-                                    />
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-                          ))}
+                          {goals.map((g) => {
+                            const rawTarget =
+                              targets[`${user.id}:${g.id}`] ??
+                              (isAssigned ? String(existingTarget(user.id, g) ?? "") : "");
+                            const parsedTarget = Number(rawTarget);
+                            return (
+                              <td key={g.id}>
+                                <div className={styles.splitTargetCell}>
+                                  {accountTargetMetric(g) ? (
+                                    <button
+                                      type="button"
+                                      className={styles.link}
+                                      onClick={() => {
+                                        if (!isSelected) togglePerson(user.id);
+                                        setExpanded((items) =>
+                                          items.includes(user.id) ? items : [...items, user.id],
+                                        );
+                                      }}
+                                    >
+                                      按账号合计 {fmt(accountTargetSum(user.id, g), g.unit)}
+                                    </button>
+                                  ) : isAssigned && !isSelected ? (
+                                    <span className={styles.splitExistingValue}>
+                                      {fmt(existingTarget(user.id, g), g.unit)}
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <input
+                                        className={styles.splitTargetInput}
+                                        type="number"
+                                        min="0"
+                                        max={1e12}
+                                        step={g.kind === "count" ? "1" : "any"}
+                                        aria-label={`${user.name}·${g.metric}目标值`}
+                                        placeholder="填写自动选中"
+                                        disabled={busy}
+                                        value={
+                                          isSelected
+                                            ? rawTarget
+                                            : (targets[`${user.id}:${g.id}`] ?? "")
+                                        }
+                                        onChange={(e) => {
+                                          if (e.target.value !== "") selectPerson(user.id);
+                                          setTargets((current) => ({
+                                            ...current,
+                                            [`${user.id}:${g.id}`]: e.target.value,
+                                          }));
+                                        }}
+                                      />
+                                      {g.unit === "元" &&
+                                        rawTarget !== "" &&
+                                        Number.isFinite(parsedTarget) &&
+                                        parsedTarget >= 10000 && (
+                                          <small className={styles.muted}>
+                                            ≈ {Number((parsedTarget / 10000).toFixed(2))} 万
+                                          </small>
+                                        )}
+                                    </>
+                                  )}
+                                  {previewKey === contextKey && (
+                                    <div className={styles.splitHistory} role="status">
+                                      <PreviousActual
+                                        result={preview[`${user.id}:${g.id}`]}
+                                        label={previousLabel}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            );
+                          })}
                         </tr>
                         {isExpanded && (
                           <tr className={styles.splitAccountRow}>
@@ -551,14 +656,14 @@ export function GoalSplitDialog({
             )}
           </section>
           <label className={styles.splitReason}>
-            拆分说明
+            拆分说明（选填）
             <textarea
               rows={2}
               value={reason}
               disabled={busy}
               onChange={(e) => setReason(e.target.value)}
               maxLength={500}
-              placeholder="补充本次目标分配的依据"
+              placeholder="选填，留空将自动记录为“拆分团队目标”"
             />
           </label>
           <p className={styles.splitHint}>

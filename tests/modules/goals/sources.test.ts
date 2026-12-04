@@ -14,7 +14,9 @@ vi.mock("@/modules/permissions/server", () => ({
 }));
 vi.mock("@/lib/business-date", () => ({ businessDate: () => "2026-10-16" }));
 import {
+  createGoalSourceCache,
   goalSourceOptions,
+  operatorAccountIds,
   resolveGoalSource,
   resolveParticipatingTeamSummary,
   validateGoalBinding,
@@ -711,4 +713,170 @@ it("still exposes known account progress when an explicitly selected account has
     ["a", "qualified"],
     ["b", "pending"],
   ]);
+});
+
+it("reuses request-scoped source scope, options, and assigned accounts across batch validations", async () => {
+  const cache = createGoalSourceCache();
+  const binding = {
+    source: "douyin" as const,
+    product: "ddz",
+    field: "controller_total_amount",
+    selection: "operators" as const,
+    account_ids: ["a1"],
+    direction: "gte" as const,
+    qualification: null,
+  };
+  m.execute
+    .mockResolvedValueOnce([
+      { id: "a1", name: "A1", unassigned: false, operator_ids: ["u1"] },
+      { id: "a2", name: "A2", unassigned: false, operator_ids: ["u2"] },
+      { id: "u0", name: "Unassigned", unassigned: true, operator_ids: ["u1"] },
+    ])
+    .mockResolvedValueOnce([
+      { id: "u1", name: "运营一" },
+      { id: "u2", name: "运营二" },
+    ]);
+
+  const firstOptions = await goalSourceOptions(actor, "douyin", "ddz", null, cache);
+  const secondOptions = await goalSourceOptions(actor, "douyin", "ddz", null, cache);
+  const u1Ids = await operatorAccountIds(actor, binding, null, ["u1"], cache);
+  const u2Ids = await operatorAccountIds(actor, binding, null, ["u2"], cache);
+  await validateGoalBinding(actor, binding, null, ["u1"], true, cache);
+
+  expect(firstOptions.accounts.map((a) => a.id)).toEqual(["a1", "a2"]);
+  expect(secondOptions).toBe(firstOptions);
+  expect(u1Ids).toEqual(["a1"]);
+  expect(u2Ids).toEqual(["a2"]);
+  expect(m.permission).toHaveBeenCalledTimes(1);
+  // 1 account query (with unassigned) + 1 operator user query; all subsequent lookups reuse cache.
+  expect(m.execute).toHaveBeenCalledTimes(2);
+});
+
+describe("extended goal sources (editing, ai_comic, recruitment)", () => {
+  it("calculates editing daily average using attendance days with active-day fallback", async () => {
+    const editingGoal: Goal = {
+      ...goal(),
+      project: "剪辑",
+      metric: "工作日日均发片",
+      unit: "条/天",
+      kind: "sum",
+      target: 12,
+      binding: {
+        source: "editing",
+        product: "editing_all",
+        field: "edited_daily_avg",
+        selection: "accounts",
+        account_ids: ["editor1"],
+        direction: "gte",
+        qualification: null,
+      },
+    };
+    m.execute
+      .mockResolvedValueOnce([{ id: "editor1", name: "刘有琛", operator_ids: ["editor1"] }])
+      .mockResolvedValueOnce([
+        {
+          user_id: "editor1",
+          valid_count: 252,
+          disqualified_count: 3,
+          total_count: 255,
+          active_days: 20,
+          last_date: "2026-09-30",
+        },
+      ])
+      .mockResolvedValueOnce([{ user_id: "editor1", work_days: 21 }]);
+
+    const result = await resolveGoalSource(actor, editingGoal);
+    expect(result.actual).toBe(12);
+    expect(result.source_result?.status).toBe("ready");
+    expect(result.source_result?.note).toContain("有效交片 252 条");
+    expect(result.source_result?.note).toContain("考勤出勤 21 天");
+    expect(m.permission).toHaveBeenCalledWith("u", "editing_workflow");
+  });
+
+  it("calculates ai_comic publish count and average views across selected platforms", async () => {
+    const comicGoal: Goal = {
+      ...goal(),
+      project: "AIGC漫剧",
+      metric: "篇均播放量",
+      unit: "次",
+      kind: "sum",
+      target: 10000,
+      binding: {
+        source: "ai_comic",
+        product: "ai_comic_all",
+        field: "avg_views",
+        selection: "accounts",
+        account_ids: ["bilibili", "kuaishou"],
+        direction: "gte",
+        qualification: null,
+      },
+    };
+    m.execute
+      .mockResolvedValueOnce([{ account_key: "sun-xiaosheng" }])
+      .mockResolvedValueOnce([
+        {
+          publish_count: 10,
+          total_views: 150000,
+          total_likes: 5000,
+          total_interactions: 6000,
+          last_date: "2026-09-29",
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          publish_count: 10,
+          total_views: 50000,
+          total_likes: 1000,
+          total_interactions: 1500,
+          last_date: "2026-09-30",
+        },
+      ]);
+
+    const result = await resolveGoalSource(actor, comicGoal);
+    expect(result.actual).toBe(10000);
+    expect(result.source_result?.status).toBe("ready");
+    expect(result.source_result?.account_values?.map((a) => [a.id, a.actual])).toEqual([
+      ["bilibili", 15000],
+      ["kuaishou", 5000],
+    ]);
+    expect(m.permission).toHaveBeenCalledWith("u", "project_ai_comic");
+  });
+
+  it("calculates recruitment live conversion rate for business anchor recruiters", async () => {
+    const recruitGoal: Goal = {
+      ...goal(),
+      project: "商务招募",
+      metric: "入会开播率 / 试播通过率",
+      unit: "%",
+      kind: "ratio",
+      target: 80,
+      binding: {
+        source: "recruitment",
+        product: "business_anchor",
+        field: "live_rate",
+        selection: "accounts",
+        account_ids: ["rec1"],
+        direction: "gte",
+        qualification: null,
+      },
+    };
+    m.execute
+      .mockResolvedValueOnce([{ id: "rec1", name: "商务一", operator_ids: ["rec1"] }])
+      .mockResolvedValueOnce([
+        {
+          user_id: "rec1",
+          signed_count: 10,
+          live_count: 8,
+          signed_and_live_count: 8,
+          candidate_count: 25,
+          last_date: "2026-09-28",
+        },
+      ]);
+
+    const result = await resolveGoalSource(actor, recruitGoal);
+    expect(result.actual).toBe(80);
+    expect(result.source_result?.status).toBe("ready");
+    expect(result.source_result?.note).toContain("8 人达标 ÷ 10 人签约/入职 = 80%");
+    expect(m.permission).toHaveBeenCalledWith("u", "business_recruitment");
+  });
 });

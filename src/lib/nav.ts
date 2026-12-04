@@ -104,6 +104,12 @@ export const NAV: NavItem[] = [
         href: "/anchors/recruit",
         module: "business_recruitment",
       },
+      {
+        key: "anchor-recruit-v2",
+        label: "商务招募(新)",
+        href: "/anchors/recruit-v2",
+        module: "recruit_v2",
+      },
       { key: "anchor-profile", label: "主播档案", href: "/anchors/profile", disabled: true },
       { key: "anchor-flow", label: "关系流转", href: "/anchors/flow", disabled: true },
     ],

@@ -166,27 +166,32 @@ describe("actual previews while setting targets", () => {
       if (!init?.method) return { ok: true, json: async () => options };
       const body = JSON.parse(init.body);
       expect(body).toMatchObject({
-        action: "preview",
+        action: "preview-batch",
         mode: "previous",
-        definition: {
+      });
+      expect(body.definitions).toHaveLength(4);
+      for (const definition of body.definitions) {
+        expect(definition).toMatchObject({
           period: "2026-10",
           dept_id: "offline",
           project: "斗地主",
           target: 0,
           binding: { selection: "operators", account_ids: [] },
-        },
-      });
-      const own = body.definition.owner_ids[0] === "u1";
+        });
+      }
       return {
         ok: true,
         json: async () => ({
-          item: {
-            ...body.definition,
-            period: "2026-09",
-            actual: own ? 30000 : 0,
-            as_of: own ? "2026-09-30" : null,
-            source_result: { status: "ready", note: own ? "" : "本期无记录，按0计入" },
-          },
+          items: body.definitions.map((definition: Goal) => {
+            const own = definition.owner_ids[0] === "u1";
+            return {
+              ...definition,
+              period: "2026-09",
+              actual: own ? 30000 : 0,
+              as_of: own ? "2026-09-30" : null,
+              source_result: { status: "ready", note: own ? "" : "本期无记录，按0计入" },
+            };
+          }),
         }),
       };
     });
@@ -208,7 +213,7 @@ describe("actual previews while setting targets", () => {
     expect(rows[0]?.textContent).toContain("3万元");
     expect(rows[1]?.textContent).toContain("0元");
     expect(document.querySelector('input[type="number"]')?.getAttribute("value")).toBe("");
-    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(fetch).toHaveBeenCalledTimes(2);
     expect(saved).not.toHaveBeenCalled();
   });
 });

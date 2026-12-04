@@ -33,6 +33,8 @@ import {
   requireGoalOwnerAssignment,
   requireGoalDefinitionAccess,
   publishTeamSchema,
+  publishGroupSchema,
+  previewBatchSchema,
 } from "./rules";
 import type {
   Goal,
@@ -46,12 +48,14 @@ import type {
 } from "./types";
 
 import {
+  createGoalSourceCache,
   goalSourceOptions,
   validateGoalBinding,
   resolveGoalSource,
   resolveParticipatingTeamSummary,
   operatorAccountIds,
   type GoalAccountOption,
+  type GoalSourceCache,
 } from "./sources";
 import {
   sameTeamMetric,
@@ -64,7 +68,7 @@ import {
 import { z } from "zod";
 import { groupGoals } from "./presentation";
 import { goalMetricWeights } from "./weights";
-import { teamPublicationPlan } from "./team-publication";
+import { pendingTeamMetricGoals, teamPublicationPlan } from "./team-publication";
 import { participatingTeamScopeSql } from "./visibility";
 
 export async function goalActor(): Promise<GoalAccess> {
@@ -413,6 +417,7 @@ async function validateTeamMember(
   child: Row,
   linkedRead = false,
   preserveAccounts = false,
+  sourceCache?: GoalSourceCache,
 ) {
   if (!child.team_parent_id || child.deleted_at || child.status === "closed") return;
   const team = await teamGroup(tx, actor, child.team_parent_id, linkedRead);
@@ -442,7 +447,7 @@ async function validateTeamMember(
     g.binding?.account_snapshot_at
       ? g.binding.account_ids
       : g.binding
-        ? operatorAccountIds(actor, g.binding, g.dept_id, g.owner_ids)
+        ? operatorAccountIds(actor, g.binding, g.dept_id, g.owner_ids, sourceCache)
         : [];
   const childIds = await idsFor(child);
   const accountTargets = child.binding?.account_targets;
@@ -458,7 +463,13 @@ async function validateTeamMember(
     fail("仅捕鱼消耗目标支持按账号拆分");
   }
   const options = parent.binding
-    ? await goalSourceOptions(actor, parent.binding.source, parent.binding.product, parent.dept_id)
+    ? await goalSourceOptions(
+        actor,
+        parent.binding.source,
+        parent.binding.product,
+        parent.dept_id,
+        sourceCache,
+      )
     : null;
   const allowed = new Set(
     parent.binding?.selection === "accounts"
@@ -495,6 +506,7 @@ async function validateAccountTargetSplit(
   ownerId: string,
   target: number,
   accountTargets: Record<string, number> | undefined,
+  sourceCache?: GoalSourceCache,
 ) {
   if (!supportsAccountTargetSplit(parent)) {
     if (accountTargets) fail("仅捕鱼消耗目标支持按账号拆分");
@@ -502,7 +514,13 @@ async function validateAccountTargetSplit(
   }
   if (!accountTargets) fail("捕鱼消耗须为每个关联账号填写目标值");
   if (!parent.binding) fail("团队目标缺少数据绑定");
-  const ids = await operatorAccountIds(actor, parent.binding, parent.dept_id, [ownerId]);
+  const ids = await operatorAccountIds(
+    actor,
+    parent.binding,
+    parent.dept_id,
+    [ownerId],
+    sourceCache,
+  );
   const keys = Object.keys(accountTargets).sort();
   if (keys.length !== ids.length || keys.some((id, index) => id !== ids[index]))
     fail("账号目标必须覆盖该运营当前匹配的全部账号");
@@ -516,6 +534,7 @@ async function applyCommand(
   actor: GoalAccess,
   command: GoalCommand,
   authorizedTeamCreate = false,
+  sourceCache?: GoalSourceCache,
 ): Promise<Goal> {
   let before: Row | null = null;
   if (command.action !== "create") {
@@ -614,8 +633,23 @@ async function applyCommand(
         account_snapshot_at: before.binding.account_snapshot_at,
       };
     else {
-      const ids = await operatorAccountIds(actor, b, next.dept_id, next.owner_ids);
-      if (!ids.length) fail("该运营暂无可匹配账号，不能发布或更新范围");
+      const ids = await operatorAccountIds(actor, b, next.dept_id, next.owner_ids, sourceCache);
+      if (!ids.length) {
+        const singleOwnerId = next.owner_ids.length === 1 ? next.owner_ids[0] : undefined;
+        const ownerName = singleOwnerId
+          ? (
+              await tx
+                .select({ name: dingtalk_user.name })
+                .from(dingtalk_user)
+                .where(eq(dingtalk_user.user_id, singleOwnerId))
+            )[0]?.name
+          : null;
+        fail(
+          ownerName
+            ? `${ownerName}：暂无可匹配账号，不能发布或更新范围`
+            : "该运营暂无可匹配账号，不能发布或更新范围",
+        );
+      }
       next.binding = { ...b, account_ids: ids, account_snapshot_at: new Date().toISOString() };
     }
   }
@@ -636,6 +670,7 @@ async function applyCommand(
       next.dept_id,
       next.owner_ids,
       next.status !== "draft" && !!next.binding.account_snapshot_at,
+      sourceCache,
     );
   await validateTeamMember(
     tx,
@@ -646,6 +681,7 @@ async function applyCommand(
       !!before?.binding?.account_snapshot_at &&
       before.team_parent_id === next.team_parent_id &&
       isDeepStrictEqual(before.binding, next.binding),
+    sourceCache,
   );
   const rootIds =
     before && !before.team_parent_id && before.binding?.selection !== "operators"
@@ -839,9 +875,20 @@ export async function mutateGoal(input: unknown): Promise<Goal> {
   const actor = await goalActor();
   const command = mutationSchema.parse(input);
   await validateCommand(actor, command);
+  const publishAfterCreate = command.action === "create" && command.publish === true;
+  if (publishAfterCreate) requireGoalPoint(actor, "publish");
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(82731582)`);
-    return applyCommand(tx, actor, command);
+    const sourceCache = createGoalSourceCache();
+    const saved = await applyCommand(tx, actor, command, false, sourceCache);
+    if (!publishAfterCreate) return saved;
+    const publishCommand: GoalCommand = {
+      action: "publish",
+      id: saved.id,
+      version: saved.version,
+      reason: command.reason,
+    };
+    return applyCommand(tx, actor, publishCommand, false, sourceCache);
   });
 }
 /** Publish one team metric and its confirmed pending personal shares in one transaction. */
@@ -868,6 +915,7 @@ export async function publishTeamGoals(input: unknown): Promise<Goal[]> {
         ),
       );
     const plan = teamPublicationPlan(actor, root, team, children.map(dto), request);
+    const sourceCache = createGoalSourceCache();
     const result: Goal[] = [];
     for (const goal of plan) {
       const command: GoalCommand = {
@@ -877,7 +925,87 @@ export async function publishTeamGoals(input: unknown): Promise<Goal[]> {
         reason: request.reason,
       };
       await validateCommand(actor, command);
-      result.push(await applyCommand(tx, actor, command));
+      result.push(await applyCommand(tx, actor, command, false, sourceCache));
+    }
+    return result;
+  });
+}
+/** Publish all pending metrics in one team group (and optionally their pending personal shares). */
+export async function publishTeamGoalGroup(input: unknown): Promise<Goal[]> {
+  const actor = await goalActor();
+  requireGoalPoint(actor, "publish");
+  if (!canManageTeamGoals(actor)) fail("只有部门负责人或有管理权限的人员可以整组发布", 403);
+  const request = publishGroupSchema.parse(input);
+  if (new Set(request.goals.map((g) => g.id)).size !== request.goals.length)
+    fail("团队指标不能重复");
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(82731582)`);
+    const firstRef = request.goals[0];
+    if (!firstRef) fail("请选择需要发布的团队指标");
+    const team = await teamGroup(tx, actor, firstRef.id);
+    const roots = request.goals.map((ref) => {
+      const matched = team.find((g) => g.id === ref.id);
+      if (!matched) fail("团队指标不存在、不在同一分组或无权访问", 404);
+      if (matched.version !== ref.version) fail("团队指标已变化，请刷新后重新确认", 409);
+      if (matched.status === "closed") fail("已归档指标不可发布", 409);
+      return matched;
+    });
+    const children = (
+      await tx
+        .select()
+        .from(goals)
+        .where(
+          and(
+            inArray(
+              goals.team_parent_id,
+              team.map((g) => g.id),
+            ),
+            isNull(goals.deleted_at),
+          ),
+        )
+    ).map(dto);
+    const plan: Goal[] = [];
+    const seenIds = new Set<string>();
+    const expectedChildren: Goal[] = [];
+    for (const root of roots) {
+      if (root.status === "draft" && !seenIds.has(root.id)) {
+        seenIds.add(root.id);
+        plan.push(root);
+      }
+      if (request.include_children) {
+        const pending = pendingTeamMetricGoals(root, team, children);
+        for (const child of pending) {
+          if (!inGoalScope(actor, child)) fail("部分个人目标超出管理范围，无法一起发布", 403);
+          if (!seenIds.has(child.id)) {
+            seenIds.add(child.id);
+            expectedChildren.push(child);
+            plan.push(child);
+          }
+        }
+      }
+    }
+    if (request.include_children) {
+      if (
+        new Set(request.children.map((g) => g.id)).size !== request.children.length ||
+        expectedChildren.length !== request.children.length ||
+        expectedChildren.some(
+          (g) => !request.children.some((ref) => ref.id === g.id && ref.version === g.version),
+        )
+      )
+        fail("待发布个人目标已变化，请刷新后核对名单和目标值", 409);
+    }
+    if (!plan.length) fail("暂无待发布目标，请刷新列表", 409);
+    const sourceCache = createGoalSourceCache();
+    const result: Goal[] = [];
+    for (const goal of plan) {
+      const command: GoalCommand = {
+        action: "publish",
+        id: goal.id,
+        version: goal.version,
+        reason: request.reason,
+      };
+      await validateCommand(actor, command);
+      result.push(await applyCommand(tx, actor, command, false, sourceCache));
     }
     return result;
   });
@@ -886,6 +1014,8 @@ export async function saveGoalMetrics(input: unknown): Promise<Goal[]> {
   const actor = await goalActor();
   const batch = metricBatchSchema.parse(input);
   validateMetricWeights(batch.definitions);
+  const publishAfterSave = batch.publish === true;
+  if (publishAfterSave) requireGoalPoint(actor, "publish");
   const commands: GoalCommand[] = batch.definitions.map((definition, index) =>
     index === 0 && batch.edit
       ? { action: "edit", ...batch.edit, definition, reason: batch.reason }
@@ -894,13 +1024,27 @@ export async function saveGoalMetrics(input: unknown): Promise<Goal[]> {
   for (const command of commands) await validateCommand(actor, command);
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(82731582)`);
+    const sourceCache = createGoalSourceCache();
     const result: Goal[] = [];
-    for (const command of commands) result.push(await applyCommand(tx, actor, command));
+    for (const command of commands) {
+      const saved = await applyCommand(tx, actor, command, false, sourceCache);
+      if (publishAfterSave && saved.status === "draft") {
+        result.push(
+          await applyCommand(
+            tx,
+            actor,
+            { action: "publish", id: saved.id, version: saved.version, reason: batch.reason },
+            false,
+            sourceCache,
+          ),
+        );
+      } else {
+        result.push(saved);
+      }
+    }
     return result;
   });
 }
-
-type PersonalSourceCache = Map<string, Promise<Awaited<ReturnType<typeof goalSourceOptions>>>>;
 
 /** Reveal only the definition needed to submit a personal share, never team actuals or other owners' accounts. */
 async function personalTeamOption(
@@ -908,15 +1052,17 @@ async function personalTeamOption(
   actor: GoalAccess,
   team: Goal[],
   ownerId: string,
-  cache: PersonalSourceCache,
+  cache: GoalSourceCache,
 ): Promise<PersonalTeamOption | null> {
-  const current = team.filter((g) => g.status !== "closed" && !g.deleted_at);
+  const current = team.filter(
+    (g) => g.status !== "closed" && !g.deleted_at && supportsTeamSplit(g),
+  );
   const first = current[0];
   if (
     !first?.binding ||
     !current.length ||
     current.length > 20 ||
-    current.some((g) => !supportsTeamSplit(g) || g.target === null || !g.confirmed)
+    current.some((g) => g.target === null || !g.confirmed)
   )
     return null;
   const children = await tx
@@ -937,13 +1083,13 @@ async function personalTeamOption(
   // This does not widen listGoals, historical records, team actuals, or mutation authorization.
   if (!own.length && current.some((g) => g.status !== "published" && !inGoalScope(actor, g)))
     return null;
-  const key = JSON.stringify([first.binding.source, first.binding.product, first.dept_id]);
-  let pending = cache.get(key);
-  if (!pending) {
-    pending = goalSourceOptions(actor, first.binding.source, first.binding.product, first.dept_id);
-    cache.set(key, pending);
-  }
-  const options = await pending;
+  const options = await goalSourceOptions(
+    actor,
+    first.binding.source,
+    first.binding.product,
+    first.dept_id,
+    cache,
+  );
   if (!options.users.some((u) => u.id === ownerId)) return null;
   const accounts = options.accounts.filter(
     (a) => a.operator_ids?.length === 1 && a.operator_ids[0] === ownerId,
@@ -1057,7 +1203,7 @@ export async function personalTeamOptions(input: unknown): Promise<PersonalTeamO
             .orderBy(asc(goals.id))
         ).map(dto);
     const result: PersonalTeamOption[] = [];
-    const cache: PersonalSourceCache = new Map();
+    const cache = createGoalSourceCache();
     for (const group of groupGoals(candidates)) {
       if (
         group.items[0]?.period !== query.period ||
@@ -1088,7 +1234,8 @@ export async function savePersonalGoals(input: unknown): Promise<Goal[]> {
     const first = team[0];
     if (!first) fail("团队目标不可用，请重新选择", 404);
     await validatePersonalOwner(actor, batch.owner_id, first.dept_id);
-    const option = await personalTeamOption(tx, actor, team, batch.owner_id, new Map());
+    const sourceCache = createGoalSourceCache();
+    const option = await personalTeamOption(tx, actor, team, batch.owner_id, sourceCache);
     if (!option) fail("团队目标尚未发布或口径未确认，或当前运营没有符合团队范围的账号", 403);
     if (
       batch.targets.length !== option.metrics.length ||
@@ -1140,7 +1287,7 @@ export async function savePersonalGoals(input: unknown): Promise<Goal[]> {
         ? { action: "edit", ...entry.edit, definition: parsedDefinition, reason: batch.reason }
         : { action: "create", definition: parsedDefinition, reason: batch.reason };
       await validateCommand(actor, command);
-      result.push(await applyCommand(tx, actor, command, true));
+      result.push(await applyCommand(tx, actor, command, true, sourceCache));
     }
     return result;
   });
@@ -1185,8 +1332,12 @@ export async function splitTeamGoals(input: unknown): Promise<Goal[]> {
     const first = rows[0];
     if (!first) fail("团队目标不存在", 404);
     const fullTeam = await teamGroup(tx, actor, first.id);
-    if (fullTeam.filter((g) => g.status !== "closed").some((g) => !rows.some((r) => r.id === g.id)))
-      fail("请在团队分组上操作，完整拆分当前全部指标");
+    if (
+      fullTeam
+        .filter((g) => g.status !== "closed" && supportsTeamSplit(g))
+        .some((g) => !rows.some((r) => r.id === g.id))
+    )
+      fail("请在团队分组上操作，完整拆分当前全部可拆分指标");
     const existing = await tx
       .select()
       .from(goals)
@@ -1202,6 +1353,7 @@ export async function splitTeamGoals(input: unknown): Promise<Goal[]> {
     const representative = existing[0]?.team_parent_id ?? rows.map((g) => g.id).sort()[0];
     if (!representative) fail("团队目标不存在", 404);
     const activeExisting = existing.filter((g) => g.status !== "closed");
+    const sourceCache = createGoalSourceCache();
     const result: Goal[] = [];
     for (const allocation of batch.allocations) {
       if (
@@ -1235,6 +1387,7 @@ export async function splitTeamGoals(input: unknown): Promise<Goal[]> {
           allocation.owner_id,
           target,
           targetEntry?.account_targets,
+          sourceCache,
         );
         const definition = personalDefinition(
           dto(parent),
@@ -1260,7 +1413,7 @@ export async function splitTeamGoals(input: unknown): Promise<Goal[]> {
             }
           : { action: "create", definition: parsedDefinition, reason: batch.reason };
         await validateCommand(actor, command);
-        result.push(await applyCommand(tx, actor, command));
+        result.push(await applyCommand(tx, actor, command, false, sourceCache));
       }
     }
     return result;
@@ -1299,8 +1452,10 @@ export async function mutateGoalGroup(input: unknown): Promise<Goal[]> {
       if (groupGoals(definitions.map(dto)).length !== 1)
         fail("调整后的指标须属于同一项目负责人分组");
     }
+    const sourceCache = createGoalSourceCache();
     const result: Goal[] = [];
-    for (const command of commands) result.push(await applyCommand(tx, actor, command));
+    for (const command of commands)
+      result.push(await applyCommand(tx, actor, command, false, sourceCache));
     return result;
   });
 }
@@ -1314,7 +1469,7 @@ export async function sourceOptions(
   requireGoalPoint(actor, "fill");
   return goalSourceOptions(
     actor,
-    z.enum(["douyin", "buyu"]).parse(source),
+    z.enum(["douyin", "buyu", "editing", "ai_comic", "recruitment"]).parse(source),
     product,
     departmentId ? z.string().min(1).max(150).parse(departmentId) : null,
   );
@@ -1328,7 +1483,15 @@ export async function previewGoal(
   const definition = definitionSchema.parse(input);
   await validateAssignment(actor, definition);
   if (!definition.binding) fail("请先选择来源指标");
-  await validateGoalBinding(actor, definition.binding, definition.dept_id, definition.owner_ids);
+  const sourceCache = createGoalSourceCache();
+  await validateGoalBinding(
+    actor,
+    definition.binding,
+    definition.dept_id,
+    definition.owner_ids,
+    false,
+    sourceCache,
+  );
   const goal: Goal = {
     ...definition,
     // A read-only preview can inspect source data before the user confirms the saved goal.
@@ -1343,10 +1506,8 @@ export async function previewGoal(
     updated_at: new Date().toISOString(),
   };
   const previous = mode === "current" ? null : previousGoalPeriod(goal.period);
-  const scopeCache: NonNullable<Parameters<typeof resolveGoalSource>[2]> = new Map();
-  const accountCache: NonNullable<Parameters<typeof resolveGoalSource>[3]> = new Map();
   const resolve = (period: string) =>
-    resolveGoalSource(actor, { ...goal, period }, scopeCache, accountCache);
+    resolveGoalSource(actor, { ...goal, period }, sourceCache.scope, sourceCache.accounts);
   if (mode === "previous") {
     if (!previous) fail("没有可查询的上一周期");
     return resolve(previous);
@@ -1356,4 +1517,65 @@ export async function previewGoal(
     previous ? resolve(previous) : Promise.resolve(undefined),
   ]);
   return { ...current, ...(prior ? { previous: prior } : {}) };
+}
+
+export async function previewGoalsBatch(
+  input: unknown,
+): Promise<(GoalPreview | { error: string })[]> {
+  const actor = await goalActor();
+  requireGoalPoint(actor, "fill");
+  const request = previewBatchSchema.parse(input);
+  const mode: GoalPreviewMode = request.mode ?? "previous";
+  const sourceCache = createGoalSourceCache();
+  const results: (GoalPreview | { error: string })[] = new Array(request.definitions.length);
+  for (let i = 0; i < request.definitions.length; i += 4) {
+    const slice = request.definitions.slice(i, i + 4);
+    await Promise.all(
+      slice.map(async (definition, offset) => {
+        const index = i + offset;
+        try {
+          await validateAssignment(actor, definition);
+          if (!definition.binding) fail("请先选择来源指标");
+          await validateGoalBinding(
+            actor,
+            definition.binding,
+            definition.dept_id,
+            definition.owner_ids,
+            false,
+            sourceCache,
+          );
+          const goal: Goal = {
+            ...definition,
+            confirmed: true,
+            id: `preview-${index}`,
+            actual: null,
+            as_of: null,
+            evidence: "",
+            status: "draft",
+            version: 1,
+            created_by: actor.userId,
+            updated_at: new Date().toISOString(),
+          };
+          const previous = mode === "current" ? null : previousGoalPeriod(goal.period);
+          const resolve = (period: string) =>
+            resolveGoalSource(actor, { ...goal, period }, sourceCache.scope, sourceCache.accounts);
+          if (mode === "previous") {
+            if (!previous) fail("没有可查询的上一周期");
+            results[index] = await resolve(previous);
+            return;
+          }
+          const [current, prior] = await Promise.all([
+            resolve(goal.period),
+            previous ? resolve(previous) : Promise.resolve(undefined),
+          ]);
+          results[index] = { ...current, ...(prior ? { previous: prior } : {}) };
+        } catch (error) {
+          results[index] = {
+            error: error instanceof Error ? error.message : "预览读取失败",
+          };
+        }
+      }),
+    );
+  }
+  return results;
 }

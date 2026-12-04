@@ -1,10 +1,11 @@
 export type GoalStatus = "draft" | "published" | "closed";
+export type GoalSource = "douyin" | "buyu" | "editing" | "ai_comic" | "recruitment";
 export interface GoalQualification {
   roi: number;
   min_cost: number;
 }
 export interface GoalBinding {
-  source: "douyin" | "buyu";
+  source: GoalSource;
   product: string;
   field: string;
   selection: "all" | "accounts" | "operators";
@@ -131,7 +132,7 @@ export interface PersonalTeamOption {
   dept_id: string | null;
   department: string;
   owners: string[];
-  source: "douyin" | "buyu";
+  source: GoalSource;
   accounts: { id: string; name: string; products?: string[] }[];
   product: string;
   metrics: {

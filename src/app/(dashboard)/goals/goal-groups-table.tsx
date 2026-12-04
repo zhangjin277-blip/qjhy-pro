@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import {
   Activity,
   Check,
@@ -43,7 +43,7 @@ export function GoalGroupsTable({
   onSplit,
   readOnly = false,
 }: {
-  onGroupOpen?: (mode: "edit" | "close", goals: Goal[]) => void;
+  onGroupOpen?: (mode: "edit" | "close" | "publish" | "copy", goals: Goal[]) => void;
   onSplit?: (goals: Goal[]) => void;
   readOnly?: boolean;
   items: Goal[];
@@ -54,7 +54,7 @@ export function GoalGroupsTable({
   allocation: (goal: Goal) => string;
   onOpen?: (mode: "detail" | "progress" | "edit" | "action", goal: Goal, action?: string) => void;
 }) {
-  const groups = groupGoals(items);
+  const groups = useMemo(() => groupGoals(items), [items]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   function toggle(key: string) {
     setOpen((current) => {
@@ -64,9 +64,11 @@ export function GoalGroupsTable({
       return next;
     });
   }
-  const fullGroups = groupGoals(allItems);
-  const groupForId = new Map(
-    fullGroups.flatMap((group) => group.items.map((g) => [g.id, group.key] as const)),
+  const fullGroups = useMemo(() => groupGoals(allItems), [allItems]);
+  const groupForId = useMemo(
+    () =>
+      new Map(fullGroups.flatMap((group) => group.items.map((g) => [g.id, group.key] as const))),
+    [fullGroups],
   );
   const children = new Map<string, GoalGroup[]>();
   const roots: GoalGroup[] = [];
@@ -284,6 +286,17 @@ export function GoalGroupsTable({
     const weights = goalMetricWeights(group.current);
     const department = departments.find((d) => d.id === first.dept_id)?.name ?? "未指定 / 跨部门";
     const heading = `${group.project} / ${department} · ${people(first)}`;
+    const isTeamGroup = !first.team_parent_id && first.binding?.selection !== "operators";
+    const splittableGoals = group.current.filter((g) => supportsTeamSplit(g) && g.target !== null);
+    const draftCount = group.current.filter((g) => g.status === "draft").length;
+    const pendingPersonalIds = new Set(
+      isTeamGroup
+        ? group.current.flatMap((g) =>
+            pendingTeamMetricGoals(g, group.items, allItems).map((c) => c.id),
+          )
+        : [],
+    );
+    const pendingPersonalCount = pendingPersonalIds.size;
     return (
       <Fragment key={group.key}>
         <tbody>
@@ -307,6 +320,16 @@ export function GoalGroupsTable({
                         ? "个人目标"
                         : "团队目标"}
                     </span>
+                    {!readOnly && draftCount > 0 && (
+                      <span className={styles.badge} style={{ marginLeft: 6 }}>
+                        {draftCount} 项草稿
+                      </span>
+                    )}
+                    {!readOnly && pendingPersonalCount > 0 && (
+                      <span className={styles.badge} style={{ marginLeft: 6 }}>
+                        {pendingPersonalCount} 项待确认个人
+                      </span>
+                    )}
                   </strong>
                   <span className={styles.muted}>{department}</span>
                 </span>
@@ -384,17 +407,28 @@ export function GoalGroupsTable({
             {!readOnly && (
               <td>
                 <div className={styles.actions}>
+                  {access.publish &&
+                    !first.read_only &&
+                    access.canManageTeam &&
+                    isTeamGroup &&
+                    (draftCount > 0 || pendingPersonalCount > 0) && (
+                      <button
+                        className={styles.link}
+                        onClick={() => onGroupOpen?.("publish", group.current)}
+                      >
+                        整组发布
+                      </button>
+                    )}
                   {access.fill &&
                     !first.read_only &&
                     access.canManageTeam &&
                     !first.team_parent_id &&
-                    group.current.length > 0 &&
-                    group.current.every((g) => supportsTeamSplit(g) && g.target !== null) && (
+                    splittableGoals.length > 0 && (
                       <button
                         className={styles.link}
                         onClick={() => {
                           setOpen((current) => new Set([...current, group.key]));
-                          onSplit?.(group.current);
+                          onSplit?.(splittableGoals);
                         }}
                       >
                         拆分目标
@@ -410,6 +444,18 @@ export function GoalGroupsTable({
                         onClick={() => onGroupOpen?.("edit", group.current)}
                       >
                         调整
+                      </button>
+                    )}
+                  {access.fill &&
+                    !first.read_only &&
+                    access.canManageTeam &&
+                    isTeamGroup &&
+                    group.current.length > 0 && (
+                      <button
+                        className={styles.link}
+                        onClick={() => onGroupOpen?.("copy", group.current)}
+                      >
+                        复制整组
                       </button>
                     )}
                   {!first.read_only &&
