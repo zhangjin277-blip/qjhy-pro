@@ -61,7 +61,6 @@ export async function POST(req: NextRequest) {
     }
     const now = new Date();
     const dir = join(
-      "recruit-v2",
       "trial-videos",
       String(now.getFullYear()),
       String(now.getMonth() + 1).padStart(2, "0"),
